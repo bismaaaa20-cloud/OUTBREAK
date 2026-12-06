@@ -1,7 +1,10 @@
 --[[
-	OUTBREAK HUB v2.7.0 (Wabah) - UI: XevoraUI
+	OUTBREAK HUB v2.8.0 (Wabah) - UI: XevoraUI
 	Gabungan Hub v1 + Spy v1, versi game (bukan lobby). PlaceId 95671619445816.
 
+	Baru di v2.8 (dari info anti-cheat: terdeteksi saat di udara lama + jauh dari titik awal):
+	- Hover Aman: lompatan singkat dekat titik awal, batas jarak/durasi/jeda, mati otomatis saat lag, selalu kembali ke tanah
+	- Penjaga Pangkalan: zombie dekat pemain/Base didahulukan, cek ulang target tiap 1.5 dtk
 	Baru di v2.7 (dari foto Explorer + anti-cheat):
 	- Zombie diambil dari workspace.Zombies saja; NPC di workspace.MatchMap.NPCs (Defences, Loadout) = TEMAN
 	- Hover/teleport DIMATIKAN (terdeteksi anti-cheat); Auto Farm diam di tempat dan bertahan dengan bidik 360 derajat
@@ -40,7 +43,7 @@
 	Hanya menarget zombie, bukan pemain. BELUM diuji di Roblox/Delta.
 ]]
 
-local VERSION = "2.7.0"
+local VERSION = "2.8.0"
 local PLACE_ID = 95671619445816
 local UNIVERSE_ID = 10774393358
 local UI_URL = "https://raw.githubusercontent.com/bismaaaa20-cloud/GUI/ui-restyle-redz/Main%20UI"
@@ -74,7 +77,7 @@ local alive = true
 local conns = {}
 local winRef, stats, con = nil, nil, nil
 local fireUntil, lastShotLog, flickUntil = 0, 0, 0
-local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, folder = nil, fz = setmetatable({}, { __mode = "k" }), dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
+local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, fps = 60, ping = 0, nextHop = 0, t0 = 0, folder = nil, fz = setmetatable({}, { __mode = "k" }), dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
 local probe, probeUntil = {}, 0
 local moneyLabel, lastMoney, moneyText = nil, nil, "--"
 
@@ -90,6 +93,14 @@ local Config = {
 	AutoPlayAgain = false,
 	AFK24 = false,
 	Full360 = true,
+	HoverMaxDist = 40,
+	HoverAirSecs = 2,
+	HoverCooldown = 5,
+	HoverLagGuard = true,
+	ThreatRadius = 60,
+	DangerRadius = 25,
+	GuardBase = true,
+	RescanSecs = 1.5,
 	Hover = false,
 	HoverMult = 3,
 	HoverSpeed = 150,
@@ -638,6 +649,7 @@ local function acquire()
 	local center = cam.ViewportSize / 2
 	local best, bestScore = nil, math.huge
 	local free = Config.Full360 and (aimOn() or Config.SilentAim)
+	local prio = (farmOn() and Config.GuardBase) and "Dekat Pangkalan" or Config.Priority
 	local basePos = nil
 	local bo = Workspace:FindFirstChild("Base")
 	if bo then
@@ -658,22 +670,25 @@ local function acquire()
 				if dist <= Config.AcquireRange then
 					local score = dist
 					local pass = true
-					if not Config.Hover then
+					if not Lk.hover then
 						pass = false
 						if dist <= Config.AimRange then
 							local sp, on = cam:WorldToViewportPoint(part.Position)
 							local off = (Vector2.new(sp.X, sp.Y) - center).Magnitude
 							if free or (on and off <= Config.AimFov) then
 								pass = true
-								if Config.Priority == "Dekat Crosshair" then
+								if prio == "Dekat Crosshair" then
 									score = on and off or (1000 + dist)
-								elseif Config.Priority == "Dekat Pangkalan" and basePos then
+								elseif prio == "Dekat Pangkalan" and basePos then
 									score = (root.Position - basePos).Magnitude
 								end
 							end
 						end
 					end
-					if pass and score < bestScore and (Config.Hover or (not Config.WallCheck) or visible(cam, char, part)) then
+					if dist <= Config.DangerRadius then
+						score = dist - 10000
+					end
+					if pass and score < bestScore and (Lk.hover or (not Config.WallCheck) or visible(cam, char, part)) then
 						best, bestScore = model, score
 					end
 				end
@@ -698,14 +713,23 @@ local function acquire()
 end
 
 local function selectTarget()
-	if not lockValid() then
+	local valid = lockValid()
+	if valid and os.clock() - Lk.acq < Config.RescanSecs then
+		buildTarget()
+		return
+	end
+	if not valid then
 		Lk.lock = nil
 		target = nil
-		if os.clock() - Lk.acq < 0.25 then
-			return
-		end
+	end
+	if os.clock() - Lk.acq >= 0.25 then
 		Lk.acq = os.clock()
+		local old = Lk.lock
+		Lk.lock = nil
 		acquire()
+		if valid and old and ((not Lk.lock) or Lk.lock.model == old.model) then
+			Lk.lock = old
+		end
 	end
 	buildTarget()
 end
@@ -2124,10 +2148,33 @@ end)
 toggle(main, "Auto Farm", "Otomatis: Ready tiap wave, serang zombie (bidik + tembak + reload), lalu Main Lagi di layar hasil. Tombol berbayar (R$) dan Kembali ke Lobi tidak pernah ditekan.", "ob_farm", false, function(v)
 	Config.AutoFarm = v
 end)
-add(main, "AddParagraph", {
-	Title = "Hover/teleport dimatikan",
-	Content = "Pindah posisi terdeteksi anti-cheat. Auto Farm sekarang diam di tempat, membidik zombie terdekat ke segala arah (360 derajat), menembak kepala, dan reload.",
-})
+toggle(main, "Penjaga Pangkalan", "Saat Auto Farm: zombie dekat Base/pemain didahulukan, target dicek ulang tiap 1.5 detik.", "ob_guard", true, function(v)
+	Config.GuardBase = v
+end)
+slider(main, "Zombie dianggap bahaya (jarak)", 10, 60, 5, 25, " stud", "ob_danger", function(v)
+	Config.DangerRadius = v
+end)
+toggle(main, "Hover Aman (berisiko)", "Lompatan SINGKAT ke atas zombie dekat titik awal lalu kembali ke tanah. Terbatas jarak, durasi, jeda; mati otomatis saat lag. Anti-cheat tetap bisa mendeteksi, coba sendiri.", "ob_hover", false, function(v)
+	Config.Hover = v
+end)
+slider(main, "Hover: jarak maks dari titik awal", 10, 80, 5, 40, " stud", "ob_hovermax", function(v)
+	Config.HoverMaxDist = v
+end)
+slider(main, "Hover: durasi di udara maks", 0.5, 4, 0.5, 2, " dtk", "ob_hoverair", function(v)
+	Config.HoverAirSecs = v
+end)
+slider(main, "Hover: jeda antar lompatan", 2, 15, 1, 5, " dtk", "ob_hovercd", function(v)
+	Config.HoverCooldown = v
+end)
+slider(main, "Hover: tinggi (x tinggi zombie)", 1.5, 6, 0.5, 3, nil, "ob_hovermult", function(v)
+	Config.HoverMult = v
+end)
+slider(main, "Hover: hanya zombie dalam jarak", 20, 120, 10, 60, " stud", "ob_threat", function(v)
+	Config.ThreatRadius = v
+end)
+toggle(main, "Hover: mati saat lag", "Batalkan hover kalau FPS < 20 atau ping > 250 ms.", "ob_hoverlag", true, function(v)
+	Config.HoverLagGuard = v
+end)
 toggle(main, "Auto Main Lagi", "Tekan Main Lagi di layar hasil saja.", "ob_again", false, function(v)
 	Config.AutoPlayAgain = v
 end)
@@ -2601,58 +2648,58 @@ task.spawn(function()
 	end
 end)
 
+-- Hover Aman: lompatan singkat dekat titik tanah terakhir; selalu kembali ke tanah
 track(RunService.Heartbeat:Connect(function(dt)
 	if not alive then
 		return
 	end
 	local char = LocalPlayer.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not root then
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not (root and hum) then
 		return
 	end
-	if not Config.Hover then
-		if Lk.hover then
-			Lk.hover = false
-			if Lk.home then
-				root.CFrame = Lk.home
+	local now = os.clock()
+	local bad = Config.HoverLagGuard and (Lk.fps < 20 or Lk.ping > 250)
+	local L = Lk.lock
+	if not Lk.hover then
+		if hum.FloorMaterial ~= Enum.Material.Air then
+			Lk.home = root.CFrame
+		end
+		if Config.Hover and L and L.root.Parent and Lk.home and (not bad) and now >= Lk.nextHop then
+			local goal = L.root.Position + Vector3.new(0, Config.HoverMult * L.h, 0)
+			local flat = Vector3.new(goal.X - Lk.home.Position.X, 0, goal.Z - Lk.home.Position.Z).Magnitude
+			local near = (L.root.Position - root.Position).Magnitude <= Config.ThreatRadius
+			if flat <= Config.HoverMaxDist and near then
+				Lk.hover = true
+				Lk.t0 = now
 			end
-			Lk.home = nil
 		end
 		return
 	end
-	local L = Lk.lock
 	local goal = nil
 	if L and L.root.Parent then
-		if not Lk.hover then
-			Lk.hover = true
-			Lk.home = Lk.home or root.CFrame
-		end
-		Lk.idle = os.clock()
 		goal = L.root.Position + Vector3.new(0, Config.HoverMult * L.h, 0)
-		Lk.hold = goal
-	elseif Lk.hover and Lk.home then
-		if os.clock() - Lk.idle <= 3 then
-			goal = Lk.hold
-		else
-			goal = Lk.home.Position
-			if (goal - root.Position).Magnitude < 3 then
-				Lk.hover = false
-				root.CFrame = Lk.home
-				Lk.home = nil
-				return
-			end
-		end
 	end
-	if goal then
-		local cur = root.Position
-		local d = (goal - cur).Magnitude
-		local newPos = goal
-		if d > 4 then
-			newPos = cur:Lerp(goal, math.clamp(Config.HoverSpeed * dt / d, 0, 1))
+	local limit = Config.HoverMaxDist + Config.HoverMult * ((L and L.h) or 6) + 5
+	local away = Lk.home and (root.Position - Lk.home.Position).Magnitude or 0
+	if (not goal) or bad or (not Config.Hover) or now - Lk.t0 > Config.HoverAirSecs or away > limit then
+		Lk.hover = false
+		Lk.nextHop = now + Config.HoverCooldown
+		if Lk.home then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.CFrame = Lk.home
 		end
-		root.AssemblyLinearVelocity = Vector3.zero
-		root.CFrame = CFrame.new(newPos) * root.CFrame.Rotation
+		return
 	end
+	local cur = root.Position
+	local d = (goal - cur).Magnitude
+	local newPos = goal
+	if d > 4 then
+		newPos = cur:Lerp(goal, math.clamp(Config.HoverSpeed * dt / d, 0, 1))
+	end
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = CFrame.new(newPos) * root.CFrame.Rotation
 end))
 
 local lastReadyClick, lastAgainClick = 0, 0
@@ -2865,10 +2912,12 @@ task.spawn(function()
 		local n = purge()
 		local fps = frames
 		frames = 0
+		Lk.fps = fps
+		Lk.ping = ping()
 		if stats then
 			pcall(stats.Set, stats, 1, tostring(n))
 			pcall(stats.Set, stats, 2, tostring(fps))
-			pcall(stats.Set, stats, 3, ping() .. " ms")
+			pcall(stats.Set, stats, 3, Lk.ping .. " ms")
 			pcall(stats.Set, stats, 4, tostring(skipped))
 			pcall(stats.Set, stats, 5, moneyText)
 			pcall(stats.Set, stats, 6, tostring(deadSeen))
