@@ -1,7 +1,12 @@
 --[[
-	OUTBREAK HUB v2.5.0 (Wabah) - UI: XevoraUI
+	OUTBREAK HUB v2.6.0 (Wabah) - UI: XevoraUI
 	Gabungan Hub v1 + Spy v1, versi game (bukan lobby). PlaceId 95671619445816.
 
+	Baru di v2.6:
+	- Kunci 1 target: hanya zombie yang dikunci yang dipantau; scan semua zombie hanya saat mencari target baru
+	- Mati = diam (tidak bergerak) atau ketinggian turun; zombie seperti itu dilewati
+	- Hover Farm: pindah ke atas zombie (3x tinggi zombie), lihat ke bawah, tembak kepala; kembali ke pangkalan saat tidak ada target
+	- Input SENTUH (touch) untuk menembak/reload/ready; mouse dan keyboard hanya kalau diizinkan manual
 	Baru di v2.5:
 	- Pencatat putaran (kredit, XP, gelombang, durasi) + penghitung putaran
 	- Silent Aim (flick): kamera diarahkan sesaat hanya saat menembak, lalu kembali
@@ -31,7 +36,7 @@
 	Hanya menarget zombie, bukan pemain. BELUM diuji di Roblox/Delta.
 ]]
 
-local VERSION = "2.5.0"
+local VERSION = "2.6.0"
 local PLACE_ID = 95671619445816
 local UNIVERSE_ID = 10774393358
 local UI_URL = "https://raw.githubusercontent.com/bismaaaa20-cloud/GUI/ui-restyle-redz/Main%20UI"
@@ -65,6 +70,7 @@ local alive = true
 local conns = {}
 local winRef, stats, con = nil, nil, nil
 local fireUntil, lastShotLog, flickUntil = 0, 0, 0
+local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
 local probe, probeUntil = {}, 0
 local moneyLabel, lastMoney, moneyText = nil, nil, "--"
 
@@ -79,6 +85,15 @@ local Config = {
 	AutoFarm = false,
 	AutoPlayAgain = false,
 	AFK24 = false,
+	Hover = false,
+	HoverMult = 3,
+	HoverSpeed = 150,
+	StillDead = true,
+	StillSecs = 1.5,
+	HeightDrop = true,
+	DropFrac = 0.35,
+	AcquireRange = 300,
+	AllowPCInput = false,
 	Watchdog = true,
 	AutoRejoin = false,
 	RequeueURL = "",
@@ -94,7 +109,7 @@ local Config = {
 	FireMethod = "Tombol Fire",
 	FireRate = 0.12,
 	AutoReady = false,
-	AimPart = "Badan",
+	AimPart = "Kepala",
 	Priority = "Terdekat",
 	AimRange = 150,
 	AimFov = 200,
@@ -395,7 +410,17 @@ end
 local function purge()
 	local n, died, friends = 0, 0, 0
 	for model in pairs(zombies) do
-		local why = deadReason(model)
+		local why = nil
+		if not model.Parent then
+			why = "dihapus"
+		else
+			local hz = zombies[model]
+			if typeof(hz) == "Instance" and ((not hz.Parent) or hz.Health <= 0) then
+				why = "health 0"
+			elseif hasAny(model.Name, DEAD_KW) then
+				why = "nama " .. model.Name
+			end
+		end
 		if why then
 			if why ~= "dihapus" then
 				deadSeen += 1
@@ -486,44 +511,134 @@ local function visible(cam, char, part)
 	return hm ~= nil and zombies[hm] ~= nil
 end
 
-local function selectTarget()
-	local cam = Workspace.CurrentCamera
-	local char = LocalPlayer.Character
-	local root = char and char:FindFirstChild("HumanoidRootPart")
-	if not (cam and root) then
+local function buildTarget()
+	local L = Lk.lock
+	if not L then
 		target = nil
 		return
 	end
+	local part = aimPart(L.model, nil)
+	if not (part and part.Parent) then
+		Lk.lock = nil
+		target = nil
+		return
+	end
+	local char = LocalPlayer.Character
+	local me = char and char:FindFirstChild("HumanoidRootPart")
+	local dist = me and (L.root.Position - me.Position).Magnitude or 0
+	target = { part = part, model = L.model, dist = dist, score = dist }
+end
+
+-- Periksa HANYA zombie yang dikunci: hidup, masih bergerak, ketinggian tidak turun
+local function lockValid()
+	local L = Lk.lock
+	if not L then
+		return false
+	end
+	local m = L.model
+	if Lk.dead[m] or not quickAlive(m) or not L.root.Parent or ignored(m) then
+		return false
+	end
+	local y = L.root.Position.Y
+	if y > L.peakY then
+		L.peakY = y
+	end
+	if Config.HeightDrop and L.peakY - y > Config.DropFrac * L.h then
+		Lk.dead[m] = true
+		Lk.lock = nil
+		if Config.Capture then
+			logLine("[Lock] " .. m.Name .. " dianggap mati: ketinggian turun")
+		end
+		return false
+	end
+	local now = os.clock()
+	local dt = now - L.t
+	if dt >= 0.25 then
+		local moved = (L.root.Position - L.pos).Magnitude
+		L.still = (moved < 0.15) and (L.still + dt) or 0
+		L.pos = L.root.Position
+		L.t = now
+		if Config.StillDead and L.still > Config.StillSecs then
+			Lk.still[m] = now + 10
+			Lk.lock = nil
+			if Config.Capture then
+				logLine("[Lock] " .. m.Name .. " diam, dilewati 10 detik")
+			end
+			return false
+		end
+	end
+	return true
+end
+
+-- Scan semua zombie hanya saat belum punya target (dibatasi 4x per detik)
+local function acquire()
+	local cam = Workspace.CurrentCamera
+	local char = LocalPlayer.Character
+	local me = char and char:FindFirstChild("HumanoidRootPart")
+	if not (cam and me) then
+		return
+	end
+	local now = os.clock()
 	local center = cam.ViewportSize / 2
-	local cands = {}
-	for model, hum in pairs(zombies) do
-		if quickAlive(model) and not ignored(model) then
-			local part = aimPart(model, hum)
-			if part then
-				local dist = (part.Position - root.Position).Magnitude
-				if dist <= Config.AimRange then
-					local sp, on = cam:WorldToViewportPoint(part.Position)
-					if on then
-						local off = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-						if off <= Config.AimFov then
-							cands[#cands + 1] = { part = part, model = model, dist = dist, score = (Config.Priority == "Terdekat") and dist or off }
+	local best, bestScore = nil, math.huge
+	for model in pairs(zombies) do
+		local su = Lk.still[model]
+		if quickAlive(model) and not Lk.dead[model] and not (su and su > now) and not ignored(model) then
+			local part = aimPart(model, nil)
+			local root = rootOf(model)
+			if part and root then
+				local dist = (root.Position - me.Position).Magnitude
+				if dist <= Config.AcquireRange then
+					local score = dist
+					local pass = true
+					if not Config.Hover then
+						pass = false
+						if dist <= Config.AimRange then
+							local sp, on = cam:WorldToViewportPoint(part.Position)
+							if on then
+								local off = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+								if off <= Config.AimFov then
+									pass = true
+									score = (Config.Priority == "Terdekat") and dist or off
+								end
+							end
 						end
+					end
+					if pass and score < bestScore and (Config.Hover or (not Config.WallCheck) or visible(cam, char, part)) then
+						best, bestScore = model, score
 					end
 				end
 			end
 		end
 	end
-	table.sort(cands, function(a, b)
-		return a.score < b.score
-	end)
-	target = nil
-	for i = 1, math.min(#cands, 8) do
-		local c = cands[i]
-		if (not Config.WallCheck) or visible(cam, char, c.part) then
-			target = c
-			break
-		end
+	if best then
+		local root = rootOf(best)
+		local okS, size = pcall(function()
+			return best:GetExtentsSize()
+		end)
+		Lk.lock = {
+			model = best,
+			root = root,
+			h = (okS and size) and math.max(size.Y, 2) or 5,
+			peakY = root.Position.Y,
+			pos = root.Position,
+			t = now,
+			still = 0,
+		}
 	end
+end
+
+local function selectTarget()
+	if not lockValid() then
+		Lk.lock = nil
+		target = nil
+		if os.clock() - Lk.acq < 0.25 then
+			return
+		end
+		Lk.acq = os.clock()
+		acquire()
+	end
+	buildTarget()
 end
 
 pcall(function()
@@ -534,7 +649,8 @@ RunService:BindToRenderStep("OBH_Aim", Enum.RenderPriority.Camera.Value + 1, fun
 		return
 	end
 	local flick = os.clock() < flickUntil
-	if not (flick or aimOn()) then
+	local hovering = Lk.hover and Lk.lock ~= nil
+	if not (flick or hovering or aimOn()) then
 		return
 	end
 	local t = target
@@ -545,7 +661,7 @@ RunService:BindToRenderStep("OBH_Aim", Enum.RenderPriority.Camera.Value + 1, fun
 	if not cam then
 		return
 	end
-	local alpha = flick and 1 or math.clamp(1 - Config.Smooth / 100, 0.03, 1)
+	local alpha = (flick or hovering) and 1 or math.clamp(1 - Config.Smooth / 100, 0.03, 1)
 	local pos = cam.CFrame.Position
 	cam.CFrame = cam.CFrame:Lerp(CFrame.new(pos, t.part.Position), alpha)
 end)
@@ -609,7 +725,7 @@ local function findFireButton()
 	return tc and tc:FindFirstChild("Fire")
 end
 
-local function tap()
+local function tapPC()
 	fireUntil = os.clock() + 0.3
 	local method = Config.FireMethod
 	if method == "Mouse executor" then
@@ -651,8 +767,58 @@ local function tap()
 	return true
 end
 
+local function touchTap(x, y)
+	if not VIM then
+		return false
+	end
+	local ok = pcall(function()
+		VIM:SendTouchEvent(7, 0, x, y)
+	end)
+	if not ok then
+		return false
+	end
+	task.wait(0.04)
+	pcall(function()
+		VIM:SendTouchEvent(7, 2, x, y)
+	end)
+	return true
+end
+
+local function guiCenter(btn)
+	local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+	local inset = (sg and sg.IgnoreGuiInset) and Vector2.new(0, 0) or GuiService:GetGuiInset()
+	return btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2 + inset.X, btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2 + inset.Y
+end
+
+-- Menembak lewat SENTUHAN pada tombol Fire (input terakhir tetap Touch)
+local function tap()
+	fireUntil = os.clock() + 0.3
+	local btn = findFireButton()
+	if btn and btn:IsA("GuiObject") then
+		local x, y = guiCenter(btn)
+		if touchTap(x, y) then
+			return true
+		end
+	end
+	if not Lk.warned then
+		Lk.warned = true
+		logLine("[Sentuh] tombol Fire tidak ketemu atau VIM:SendTouchEvent tidak didukung executor.")
+	end
+	if Config.AllowPCInput then
+		return tapPC()
+	end
+	return false
+end
+
 local function tapGui(btn)
 	if not (VIM and btn and btn:IsA("GuiObject")) then
+		return false
+	end
+	local gx, gy = guiCenter(btn)
+	if touchTap(gx, gy) then
+		return true
+	end
+	if not Config.AllowPCInput then
 		return false
 	end
 	local sg = btn:FindFirstAncestorOfClass("ScreenGui")
@@ -736,7 +902,7 @@ local function doReload()
 	if btn and tapGui(btn) then
 		return "tombol " .. btn:GetFullName()
 	end
-	if VIM then
+	if VIM and Config.AllowPCInput then
 		pcall(function()
 			VIM:SendKeyEvent(true, Enum.KeyCode.R, false, game)
 		end)
@@ -750,7 +916,7 @@ local function doReload()
 end
 
 local function pressKey(code)
-	if not VIM then
+	if not (VIM and Config.AllowPCInput) then
 		return false
 	end
 	pcall(function()
@@ -1769,6 +1935,14 @@ end
 
 local function stop()
 	alive = false
+	if Lk.hover and Lk.home then
+		pcall(function()
+			local r = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+			if r then
+				r.CFrame = Lk.home
+			end
+		end)
+	end
 	pcall(function()
 		RunService:Set3dRenderingEnabled(true)
 	end)
@@ -1881,6 +2055,27 @@ end)
 toggle(main, "Auto Farm", "Otomatis: Ready tiap wave, serang zombie (bidik + tembak + reload), lalu Main Lagi di layar hasil. Tombol berbayar (R$) dan Kembali ke Lobi tidak pernah ditekan.", "ob_farm", false, function(v)
 	Config.AutoFarm = v
 end)
+toggle(main, "Hover Farm (lebih aman)", "Pindah ke atas zombie yang dikunci (3x tinggi zombie), lihat ke bawah, tembak kepala. Kembali ke pangkalan kalau tidak ada target. Jalankan bersama Auto Farm.", "ob_hover", false, function(v)
+	Config.Hover = v
+end)
+slider(main, "Tinggi hover (x tinggi zombie)", 1.5, 6, 0.5, 3, nil, "ob_hovermult", function(v)
+	Config.HoverMult = v
+end)
+slider(main, "Kecepatan pindah", 40, 300, 10, 150, " stud/dtk", "ob_hoverspeed", function(v)
+	Config.HoverSpeed = v
+end)
+add(main, "AddButton", {
+	Name = "Simpan posisi ini sebagai pangkalan",
+	Desc = "Tempat kembali saat tidak ada target.",
+	Callback = function()
+		local char = LocalPlayer.Character
+		local r = char and char:FindFirstChild("HumanoidRootPart")
+		if r then
+			Lk.home = r.CFrame
+			logLine("[Hover] pangkalan disimpan.")
+		end
+	end,
+})
 toggle(main, "Auto Main Lagi", "Tekan Main Lagi di layar hasil saja.", "ob_again", false, function(v)
 	Config.AutoPlayAgain = v
 end)
@@ -1944,14 +2139,9 @@ add(aimTab, "AddButton", {
 toggle(aimTab, "Auto Tembak saja", "Tembak tanpa menggerakkan kamera.", "ob_fire", false, function(v)
 	Config.AutoFire = v
 end)
-add(aimTab, "AddDropdown", {
-	Name = "Cara tembak",
-	Options = { "Tombol Fire", "Klik layar", "Mouse executor" },
-	Default = "Tombol Fire",
-	Callback = function(v)
-		Config.FireMethod = v
-	end,
-})
+toggle(aimTab, "Izinkan input PC (mouse/keyboard)", "Cadangan kalau sentuhan gagal. Membuat game melihat input PC, biarkan mati.", "ob_pcinput", false, function(v)
+	Config.AllowPCInput = v
+end)
 slider(aimTab, "Kecepatan tembak (jeda)", 0.05, 0.5, 0.01, 0.12, " dtk", "ob_firerate", function(v)
 	Config.FireRate = v
 end)
@@ -1960,12 +2150,31 @@ add(aimTab, "AddButton", {
 	Desc = "Ketuk sekali dengan cara di atas, hasilnya di tab Log.",
 	Callback = function()
 		task.spawn(function()
-			logLine("[Tes tembak] cara=" .. Config.FireMethod .. " -> " .. (tap() and "ketukan dikirim" or "gagal (VIM/mouse1press tidak ada)"))
+			local before = tostring(UserInputService:GetLastInputType())
+			local okTap = tap()
+			task.wait(0.2)
+			logLine("[Tes tembak] sentuh -> " .. (okTap and "terkirim" or "gagal") .. " | input terakhir: " .. before .. " -> " .. tostring(UserInputService:GetLastInputType()))
 		end)
 	end,
 })
 toggle(aimTab, "Auto Serang ikut bidik kamera", "Disarankan nyala: tanpa bidik, peluru tidak mengenai zombie.", "ob_autoaim", true, function(v)
 	Config.AutoAim = v
+end)
+add(aimTab, "AddSection", "Kunci 1 target (hidup/mati)")
+toggle(aimTab, "Diam = mati", "Zombie yang tidak bergerak dianggap mati dan dilewati 10 detik.", "ob_stilldead", true, function(v)
+	Config.StillDead = v
+end)
+slider(aimTab, "Dianggap diam setelah", 1, 5, 0.5, 1.5, " dtk", "ob_stillsecs", function(v)
+	Config.StillSecs = v
+end)
+toggle(aimTab, "Ketinggian turun = mati", "Zombie yang jatuh/rebah lebih rendah dari tinggi awalnya tidak ditarget.", "ob_heightdrop", true, function(v)
+	Config.HeightDrop = v
+end)
+slider(aimTab, "Batas turun (x tinggi zombie)", 0.15, 0.7, 0.05, 0.35, nil, "ob_dropfrac", function(v)
+	Config.DropFrac = v
+end)
+slider(aimTab, "Jarak cari target", 50, 500, 10, 300, " stud", "ob_acqrange", function(v)
+	Config.AcquireRange = v
 end)
 add(aimTab, "AddSection", "Silent Aim")
 toggle(aimTab, "Silent Aim (flick kamera sesaat)", "Kamera diarahkan ke zombie hanya saat menembak lalu kembali. Berlaku untuk Auto Tembak/Auto Serang/Auto Farm; menggantikan bidik kamera terus-menerus.", "ob_silentflick", false, function(v)
@@ -2010,7 +2219,7 @@ end)
 add(aimTab, "AddDropdown", {
 	Name = "Bagian target",
 	Options = { "Kepala", "Badan", "Tengah" },
-	Default = "Badan",
+	Default = "Kepala",
 	Callback = function(v)
 		Config.AimPart = v
 	end,
@@ -2335,6 +2544,60 @@ task.spawn(function()
 		task.wait(0.3)
 	end
 end)
+
+track(RunService.Heartbeat:Connect(function(dt)
+	if not alive then
+		return
+	end
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+	if not Config.Hover then
+		if Lk.hover then
+			Lk.hover = false
+			if Lk.home then
+				root.CFrame = Lk.home
+			end
+			Lk.home = nil
+		end
+		return
+	end
+	local L = Lk.lock
+	local goal = nil
+	if L and L.root.Parent then
+		if not Lk.hover then
+			Lk.hover = true
+			Lk.home = Lk.home or root.CFrame
+		end
+		Lk.idle = os.clock()
+		goal = L.root.Position + Vector3.new(0, Config.HoverMult * L.h, 0)
+		Lk.hold = goal
+	elseif Lk.hover and Lk.home then
+		if os.clock() - Lk.idle <= 3 then
+			goal = Lk.hold
+		else
+			goal = Lk.home.Position
+			if (goal - root.Position).Magnitude < 3 then
+				Lk.hover = false
+				root.CFrame = Lk.home
+				Lk.home = nil
+				return
+			end
+		end
+	end
+	if goal then
+		local cur = root.Position
+		local d = (goal - cur).Magnitude
+		local newPos = goal
+		if d > 4 then
+			newPos = cur:Lerp(goal, math.clamp(Config.HoverSpeed * dt / d, 0, 1))
+		end
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.CFrame = CFrame.new(newPos) * root.CFrame.Rotation
+	end
+end))
 
 local lastReadyClick, lastAgainClick = 0, 0
 task.spawn(function()
