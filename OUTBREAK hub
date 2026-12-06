@@ -1,7 +1,11 @@
 --[[
-	OUTBREAK HUB v2.6.0 (Wabah) - UI: XevoraUI
+	OUTBREAK HUB v2.7.0 (Wabah) - UI: XevoraUI
 	Gabungan Hub v1 + Spy v1, versi game (bukan lobby). PlaceId 95671619445816.
 
+	Baru di v2.7 (dari foto Explorer + anti-cheat):
+	- Zombie diambil dari workspace.Zombies saja; NPC di workspace.MatchMap.NPCs (Defences, Loadout) = TEMAN
+	- Hover/teleport DIMATIKAN (terdeteksi anti-cheat); Auto Farm diam di tempat dan bertahan dengan bidik 360 derajat
+	- Prioritas 'Dekat Pangkalan', log penyebab kematian pemain ([Mati-Saya])
 	Baru di v2.6:
 	- Kunci 1 target: hanya zombie yang dikunci yang dipantau; scan semua zombie hanya saat mencari target baru
 	- Mati = diam (tidak bergerak) atau ketinggian turun; zombie seperti itu dilewati
@@ -36,7 +40,7 @@
 	Hanya menarget zombie, bukan pemain. BELUM diuji di Roblox/Delta.
 ]]
 
-local VERSION = "2.6.0"
+local VERSION = "2.7.0"
 local PLACE_ID = 95671619445816
 local UNIVERSE_ID = 10774393358
 local UI_URL = "https://raw.githubusercontent.com/bismaaaa20-cloud/GUI/ui-restyle-redz/Main%20UI"
@@ -70,7 +74,7 @@ local alive = true
 local conns = {}
 local winRef, stats, con = nil, nil, nil
 local fireUntil, lastShotLog, flickUntil = 0, 0, 0
-local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
+local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, folder = nil, fz = setmetatable({}, { __mode = "k" }), dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
 local probe, probeUntil = {}, 0
 local moneyLabel, lastMoney, moneyText = nil, nil, "--"
 
@@ -85,6 +89,7 @@ local Config = {
 	AutoFarm = false,
 	AutoPlayAgain = false,
 	AFK24 = false,
+	Full360 = true,
 	Hover = false,
 	HoverMult = 3,
 	HoverSpeed = 150,
@@ -283,6 +288,10 @@ local function quickAlive(model)
 	if not model.Parent then
 		return false
 	end
+	local fz = Lk.fz[model]
+	if fz and not model:IsDescendantOf(fz) then
+		return false
+	end
 	local hum = zombies[model]
 	if typeof(hum) == "Instance" and ((not hum.Parent) or hum.Health <= 0) then
 		return false
@@ -304,6 +313,14 @@ local function classify(model)
 	end
 	if markedEnemy[nm] or zombieKeys[nm] then
 		return "musuh"
+	end
+	if Lk.folder and model:IsDescendantOf(Lk.folder) then
+		return "musuh"
+	end
+	local mm = Workspace:FindFirstChild("MatchMap")
+	local npcs = mm and mm:FindFirstChild("NPCs")
+	if npcs and model:IsDescendantOf(npcs) then
+		return "teman"
 	end
 	local sources = { model }
 	local hum = model:FindFirstChildOfClass("Humanoid")
@@ -390,6 +407,25 @@ local function registerModel(model)
 	zombies[model] = model:FindFirstChildOfClass("Humanoid") or true
 end
 
+-- Zombie asli ada di workspace.Zombies; folder lain (ZombieBursts/Hazards/Missiles) bukan target
+local function hookZombieFolder()
+	local f = Workspace:FindFirstChild("Zombies")
+	if not f or Lk.folder == f then
+		return
+	end
+	Lk.folder = f
+	local function addZ(c)
+		if c:IsA("Model") then
+			Lk.fz[c] = f
+			registerModel(c)
+		end
+	end
+	for _, c in ipairs(f:GetChildren()) do
+		addZ(c)
+	end
+	track(f.ChildAdded:Connect(addZ))
+end
+
 local function ignored(model)
 	local cls = classOf(model)
 	if cls == "teman" then
@@ -415,7 +451,17 @@ local function purge()
 			why = "dihapus"
 		else
 			local hz = zombies[model]
-			if typeof(hz) == "Instance" and ((not hz.Parent) or hz.Health <= 0) then
+			if hz == true then
+				local h2 = model:FindFirstChildOfClass("Humanoid")
+				if h2 then
+					zombies[model] = h2
+					hz = h2
+				end
+			end
+			local fz = Lk.fz[model]
+			if fz and not model:IsDescendantOf(fz) then
+				why = "keluar folder Zombies"
+			elseif typeof(hz) == "Instance" and ((not hz.Parent) or hz.Health <= 0) then
 				why = "health 0"
 			elseif hasAny(model.Name, DEAD_KW) then
 				why = "nama " .. model.Name
@@ -440,7 +486,12 @@ local function purge()
 	return n
 end
 
+pcall(hookZombieFolder)
+
 task.spawn(function()
+	if Lk.folder then
+		return
+	end
 	local n = 0
 	for _, d in ipairs(Workspace:GetDescendants()) do
 		if not alive then
@@ -457,8 +508,13 @@ task.spawn(function()
 end)
 
 track(Workspace.DescendantAdded:Connect(function(d)
+	if Lk.folder and not lagApplied then
+		return
+	end
 	if d:IsA("Humanoid") then
-		register(d)
+		if not Lk.folder then
+			register(d)
+		end
 	elseif d:IsA("Model") and zombieKeys[d.Name:lower()] then
 		registerModel(d)
 	elseif lagApplied then
@@ -581,6 +637,17 @@ local function acquire()
 	local now = os.clock()
 	local center = cam.ViewportSize / 2
 	local best, bestScore = nil, math.huge
+	local free = Config.Full360 and (aimOn() or Config.SilentAim)
+	local basePos = nil
+	local bo = Workspace:FindFirstChild("Base")
+	if bo then
+		local pp = bo:FindFirstChild("Primary")
+		if pp and pp:IsA("BasePart") then
+			basePos = pp.Position
+		elseif bo:IsA("Model") then
+			basePos = bo:GetPivot().Position
+		end
+	end
 	for model in pairs(zombies) do
 		local su = Lk.still[model]
 		if quickAlive(model) and not Lk.dead[model] and not (su and su > now) and not ignored(model) then
@@ -595,11 +662,13 @@ local function acquire()
 						pass = false
 						if dist <= Config.AimRange then
 							local sp, on = cam:WorldToViewportPoint(part.Position)
-							if on then
-								local off = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-								if off <= Config.AimFov then
-									pass = true
-									score = (Config.Priority == "Terdekat") and dist or off
+							local off = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+							if free or (on and off <= Config.AimFov) then
+								pass = true
+								if Config.Priority == "Dekat Crosshair" then
+									score = on and off or (1000 + dist)
+								elseif Config.Priority == "Dekat Pangkalan" and basePos then
+									score = (root.Position - basePos).Magnitude
 								end
 							end
 						end
@@ -2055,26 +2124,9 @@ end)
 toggle(main, "Auto Farm", "Otomatis: Ready tiap wave, serang zombie (bidik + tembak + reload), lalu Main Lagi di layar hasil. Tombol berbayar (R$) dan Kembali ke Lobi tidak pernah ditekan.", "ob_farm", false, function(v)
 	Config.AutoFarm = v
 end)
-toggle(main, "Hover Farm (lebih aman)", "Pindah ke atas zombie yang dikunci (3x tinggi zombie), lihat ke bawah, tembak kepala. Kembali ke pangkalan kalau tidak ada target. Jalankan bersama Auto Farm.", "ob_hover", false, function(v)
-	Config.Hover = v
-end)
-slider(main, "Tinggi hover (x tinggi zombie)", 1.5, 6, 0.5, 3, nil, "ob_hovermult", function(v)
-	Config.HoverMult = v
-end)
-slider(main, "Kecepatan pindah", 40, 300, 10, 150, " stud/dtk", "ob_hoverspeed", function(v)
-	Config.HoverSpeed = v
-end)
-add(main, "AddButton", {
-	Name = "Simpan posisi ini sebagai pangkalan",
-	Desc = "Tempat kembali saat tidak ada target.",
-	Callback = function()
-		local char = LocalPlayer.Character
-		local r = char and char:FindFirstChild("HumanoidRootPart")
-		if r then
-			Lk.home = r.CFrame
-			logLine("[Hover] pangkalan disimpan.")
-		end
-	end,
+add(main, "AddParagraph", {
+	Title = "Hover/teleport dimatikan",
+	Content = "Pindah posisi terdeteksi anti-cheat. Auto Farm sekarang diam di tempat, membidik zombie terdekat ke segala arah (360 derajat), menembak kepala, dan reload.",
 })
 toggle(main, "Auto Main Lagi", "Tekan Main Lagi di layar hasil saja.", "ob_again", false, function(v)
 	Config.AutoPlayAgain = v
@@ -2086,13 +2138,13 @@ toggle(main, "Auto Ready", "Tekan tombol Ready di MatchUI otomatis (jika ada).",
 	Config.AutoReady = v
 end)
 add(main, "AddSection", "Gerak")
-toggle(main, "Speed", "Naikkan kecepatan jalan.", "ob_speed", false, function(v)
+toggle(main, "Speed", "Naikkan kecepatan jalan. Berisiko terdeteksi anti-cheat.", "ob_speed", false, function(v)
 	Config.Speed = v
 end)
 slider(main, "Kecepatan", 16, 80, 1, 24, nil, "ob_speedval", function(v)
 	Config.SpeedValue = v
 end)
-toggle(main, "Lompat Tanpa Batas", nil, "ob_infjump", false, function(v)
+toggle(main, "Lompat Tanpa Batas", "Berisiko terdeteksi anti-cheat.", "ob_infjump", false, function(v)
 	Config.InfJump = v
 end)
 add(main, "AddSection", "Sistem")
@@ -2176,6 +2228,9 @@ end)
 slider(aimTab, "Jarak cari target", 50, 500, 10, 300, " stud", "ob_acqrange", function(v)
 	Config.AcquireRange = v
 end)
+toggle(aimTab, "Bidik 360 derajat", "Zombie di belakang juga ditarget (kamera berputar). Berlaku saat bidik kamera atau Silent Aim flick aktif.", "ob_full360", true, function(v)
+	Config.Full360 = v
+end)
 add(aimTab, "AddSection", "Silent Aim")
 toggle(aimTab, "Silent Aim (flick kamera sesaat)", "Kamera diarahkan ke zombie hanya saat menembak lalu kembali. Berlaku untuk Auto Tembak/Auto Serang/Auto Farm; menggantikan bidik kamera terus-menerus.", "ob_silentflick", false, function(v)
 	Config.SilentAim = v
@@ -2226,7 +2281,7 @@ add(aimTab, "AddDropdown", {
 })
 add(aimTab, "AddDropdown", {
 	Name = "Prioritas",
-	Options = { "Terdekat", "Dekat Crosshair" },
+	Options = { "Terdekat", "Dekat Crosshair", "Dekat Pangkalan" },
 	Default = "Terdekat",
 	Callback = function(v)
 		Config.Priority = v
@@ -2531,6 +2586,7 @@ task.spawn(function()
 		fovFrame.Visible = (aimOn() or Config.SilentAim) and Config.ShowFov
 		fovFrame.Size = UDim2.fromOffset(Config.AimFov * 2, Config.AimFov * 2)
 		pcall(espUpdate)
+		pcall(hookZombieFolder)
 		if lagWanted() and not lagApplied and not lagBusy then
 			lagBusy = true
 			task.spawn(function()
@@ -2705,6 +2761,24 @@ local function checkRound()
 	end
 end
 
+local function watchDeath(char)
+	task.spawn(function()
+		local hum = char:WaitForChild("Humanoid", 10)
+		if not hum then
+			return
+		end
+		track(hum.Died:Connect(function()
+			local t = target
+			local mag, res = readAmmo()
+			logLine(string.format("[Mati-Saya] gelombang=%s peluru=%s | target=%s jarak=%.1f | zombie hidup=%s | AutoFarm=%s", tostring(curWave), mag and (mag .. "/" .. res) or "?", (t and t.model) and t.model.Name or "tidak ada", (t and t.dist) or 0, tostring(purge()), tostring(farmOn())))
+		end))
+	end)
+end
+if LocalPlayer.Character then
+	watchDeath(LocalPlayer.Character)
+end
+track(LocalPlayer.CharacterAdded:Connect(watchDeath))
+
 track(GuiService.ErrorMessageChanged:Connect(function(msg)
 	if msg and msg ~= "" and (Config.AutoRejoin or Config.AFK24) then
 		task.delay(5, rejoin, "error: " .. tostring(msg):sub(1, 60))
@@ -2747,6 +2821,10 @@ task.spawn(function()
 			if Config.AFK24 and (Config.SpyOn or Config.Capture) then
 				Config.SpyOn = false
 				Config.Capture = false
+			end
+			if Config.AFK24 and (Config.Speed or Config.InfJump) then
+				Config.Speed = false
+				Config.InfJump = false
 			end
 			if (Config.AntiAFK or Config.AFK24) and ticks % 8 == 0 then
 				VirtualUser:CaptureController()
