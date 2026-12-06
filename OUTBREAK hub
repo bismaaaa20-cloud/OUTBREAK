@@ -1,7 +1,10 @@
 --[[
-	OUTBREAK HUB v2.8.0 (Wabah) - UI: XevoraUI
+	OUTBREAK HUB v2.9.0 (Wabah) - UI: XevoraUI
 	Gabungan Hub v1 + Spy v1, versi game (bukan lobby). PlaceId 95671619445816.
 
+	Baru di v2.9 (Silent Aim terverifikasi):
+	- Tembak hanya setelah kamera SEJAJAR dengan titik bidik (toleransi derajat bisa diatur), lalu kamera dilepas
+	- Hook raycast ikut aktif sebagai cadangan; paket hit (0x5a) dihitung -> statistik Akurasi + auto-tune ke Badan
 	Baru di v2.8 (dari info anti-cheat: terdeteksi saat di udara lama + jauh dari titik awal):
 	- Hover Aman: lompatan singkat dekat titik awal, batas jarak/durasi/jeda, mati otomatis saat lag, selalu kembali ke tanah
 	- Penjaga Pangkalan: zombie dekat pemain/Base didahulukan, cek ulang target tiap 1.5 dtk
@@ -43,7 +46,7 @@
 	Hanya menarget zombie, bukan pemain. BELUM diuji di Roblox/Delta.
 ]]
 
-local VERSION = "2.8.0"
+local VERSION = "2.9.0"
 local PLACE_ID = 95671619445816
 local UNIVERSE_ID = 10774393358
 local UI_URL = "https://raw.githubusercontent.com/bismaaaa20-cloud/GUI/ui-restyle-redz/Main%20UI"
@@ -77,13 +80,15 @@ local alive = true
 local conns = {}
 local winRef, stats, con = nil, nil, nil
 local fireUntil, lastShotLog, flickUntil = 0, 0, 0
-local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, fps = 60, ping = 0, nextHop = 0, t0 = 0, folder = nil, fz = setmetatable({}, { __mode = "k" }), dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
+local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, fps = 60, ping = 0, nextHop = 0, t0 = 0, shots = 0, hits = 0, tS = 0, tH = 0, lastTapT = 0, aim = nil, folder = nil, fz = setmetatable({}, { __mode = "k" }), dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
 local probe, probeUntil = {}, 0
 local moneyLabel, lastMoney, moneyText = nil, nil, "--"
 
 local Config = {
 	AutoAttack = false,
-	SilentAim = false,
+	SilentAim = true,
+	AlignDeg = 1.5,
+	AutoTune = true,
 	SilentAlways = false,
 	Capture = false,
 	OnlyDetected = false,
@@ -546,7 +551,7 @@ local function aimOn()
 end
 
 local function silentOn()
-	return Config.SilentHook
+	return Config.SilentHook or Config.SilentAim
 end
 
 local function fireOn()
@@ -1553,6 +1558,40 @@ local function onRemote(inst, method, args)
 	end)
 end
 
+-- Paket hit (id 0x5a, dugaan dari log): [id][arah f32x3][jumlah u8][jarak f32][titik hit f32x3]...
+local function onShot(inst, buf)
+	pcall(function()
+		if typeof(buf) ~= "buffer" or typeof(inst) ~= "Instance" or inst.Name ~= "ByteNetReliable" then
+			return
+		end
+		if buffer.len(buf) < 30 or buffer.readu8(buf, 0) ~= 0x5a then
+			return
+		end
+		if os.clock() - Lk.lastTapT > 1.2 then
+			return
+		end
+		Lk.hits += 1
+		Lk.tH += 1
+		if Config.Capture and Lk.aim then
+			local hp = Vector3.new(buffer.readf32(buf, 18), buffer.readf32(buf, 22), buffer.readf32(buf, 26))
+			logLine(string.format("[Hit] jarak titik hit ke titik bidik=%.1f", (hp - Lk.aim).Magnitude))
+		end
+	end)
+end
+
+local function evalAim()
+	if Lk.shots < 10 then
+		return
+	end
+	local rate = math.min(Lk.hits / Lk.shots, 1)
+	logLine(string.format("[Akurasi] %d/%d = %d%%", Lk.hits, Lk.shots, math.floor(rate * 100)))
+	if Config.AutoTune and rate < 0.5 and Config.AimPart == "Kepala" then
+		Config.AimPart = "Badan"
+		logLine("[Akurasi] sering meleset ke kepala, target diganti ke Badan.")
+	end
+	Lk.shots, Lk.hits = 0, 0
+end
+
 local function installHook()
 	if hookInstalled then
 		return true
@@ -1569,6 +1608,9 @@ local function installHook()
 			if m == "FireServer" or m == "InvokeServer" then
 				if Config.SpyOn and alive then
 					task.defer(onRemote, self, m, table.pack(...))
+				end
+				if Config.SilentAim and alive and m == "FireServer" then
+					task.defer(onShot, self, (...))
 				end
 			elseif RAYM[m] and alive and not (checkcaller and checkcaller()) then
 				if probeUntil > os.clock() then
@@ -2140,6 +2182,7 @@ stats = add(main, "AddStats", {
 	{ Label = "Teman", Value = "0" },
 	{ Label = "Putaran", Value = "0" },
 	{ Label = "Hasil", Value = "0" },
+	{ Label = "Akurasi", Value = "--" },
 })
 add(main, "AddSection", "Cari Uang")
 toggle(main, "Mode AFK 24 jam", "Auto Farm + booster level 3 + render 3D mati + batas FPS 20 + watchdog + rejoin otomatis. Spy dimatikan otomatis.", "ob_afk24", false, function(v)
@@ -2279,8 +2322,17 @@ toggle(aimTab, "Bidik 360 derajat", "Zombie di belakang juga ditarget (kamera be
 	Config.Full360 = v
 end)
 add(aimTab, "AddSection", "Silent Aim")
-toggle(aimTab, "Silent Aim (flick kamera sesaat)", "Kamera diarahkan ke zombie hanya saat menembak lalu kembali. Berlaku untuk Auto Tembak/Auto Serang/Auto Farm; menggantikan bidik kamera terus-menerus.", "ob_silentflick", false, function(v)
+toggle(aimTab, "Silent Aim (tidak perlu membidik)", "Skrip membidik sesaat, menunggu kamera sejajar dengan kepala zombie, menembak, lalu melepas kamera. Berlaku untuk Auto Tembak/Auto Serang/Auto Farm. Akurasi terukur di tab Utama.", "ob_silentflick", true, function(v)
+	if v and not installHook() then
+		notify("Hook tidak aktif", "Executor tidak mendukung hookmetamethod: hanya flick kamera yang jalan, akurasi tidak terukur.", "warn")
+	end
 	Config.SilentAim = v
+end)
+slider(aimTab, "Toleransi sejajar (derajat)", 0.5, 5, 0.5, 1.5, nil, "ob_aligndeg", function(v)
+	Config.AlignDeg = v
+end)
+toggle(aimTab, "Auto-tune (ganti ke Badan kalau sering meleset)", "Kalau akurasi di bawah 50% pada 10 tembakan terakhir.", "ob_autotune", true, function(v)
+	Config.AutoTune = v
 end)
 toggle(aimTab, "Silent Aim hook (eksperimen)", "Peluru dibelokkan lewat hook raycast. Belum terbukti.", "ob_silent", false, function(v)
 	if v and not installHook() then
@@ -2615,12 +2667,37 @@ task.spawn(function()
 				local t = target
 				logLine(string.format("[Tembak] target=%s jarak=%.1f", t.model and t.model.Name or "?", t.dist or 0))
 			end
+			local ready = true
 			if Config.SilentAim then
-				flickUntil = os.clock() + 0.3
-				RunService.Heartbeat:Wait()
-				RunService.Heartbeat:Wait()
+				flickUntil = os.clock() + 0.6
+				ready = false
+				for _ = 1, 8 do
+					RunService.Heartbeat:Wait()
+					local cam = Workspace.CurrentCamera
+					local t2 = target
+					if cam and t2 and t2.part.Parent then
+						local dirv = t2.part.Position - cam.CFrame.Position
+						if dirv.Magnitude > 0.1 and cam.CFrame.LookVector:Dot(dirv.Unit) >= math.cos(math.rad(Config.AlignDeg)) then
+							ready = true
+							Lk.aim = t2.part.Position
+							break
+						end
+					else
+						break
+					end
+				end
 			end
-			pcall(tap)
+			if ready then
+				Lk.shots += 1
+				Lk.tS += 1
+				Lk.lastTapT = os.clock()
+				pcall(tap)
+			end
+			if Config.SilentAim then
+				task.wait(0.06)
+				flickUntil = 0
+				evalAim()
+			end
 			task.wait(Config.FireRate)
 		else
 			task.wait(0.1)
@@ -2924,6 +3001,7 @@ task.spawn(function()
 			pcall(stats.Set, stats, 7, tostring(friendN))
 			pcall(stats.Set, stats, 8, rounds .. " (G" .. curWave .. ")")
 			pcall(stats.Set, stats, 9, totCred .. " kr / " .. totXP .. " xp")
+			pcall(stats.Set, stats, 10, Lk.tS > 0 and (math.min(math.floor(Lk.tH / Lk.tS * 100), 100) .. "% (" .. Lk.tS .. " tembakan)") or "--")
 		end
 	end
 end)
