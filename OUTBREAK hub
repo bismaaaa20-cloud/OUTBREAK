@@ -1,0 +1,2554 @@
+--[[
+	OUTBREAK HUB v2.5.0 (Wabah) - UI: XevoraUI
+	Gabungan Hub v1 + Spy v1, versi game (bukan lobby). PlaceId 95671619445816.
+
+	Baru di v2.5:
+	- Pencatat putaran (kredit, XP, gelombang, durasi) + penghitung putaran
+	- Silent Aim (flick): kamera diarahkan sesaat hanya saat menembak, lalu kembali
+	- Mode AFK 24 jam: Auto Farm + booster maksimum + render 3D mati + batas FPS + watchdog + rejoin
+	- FPS booster 3 level (efek, material, tekstur, kualitas render, post-effect), semua bisa dikembalikan
+	Baru di v2.4:
+	- Auto Farm: Ready -> serang (bidik+tembak+reload) -> Main Lagi, tanpa menekan tombol berbayar (R$)
+	- Klasifikasi NPC: MUSUH / TEMAN / ? (atribut, tag, nama, tanda manual dari crosshair); teman tidak ditarget
+	- Penghitung zombie hidup, mati, dan teman; ESP teman hijau
+	Baru di v2.3 (dari analisis video):
+	- Auto Reload: magasin kosong tidak lagi membuat Auto Tembak berhenti
+	- Lingkaran FOV hanya tampil saat bidik kamera aktif; loop bidik lebih ringan
+	Baru di v2.2:
+	- Pantau Spawn: cari zombie asli otomatis (kelompok model terbanyak), bedakan hidup/mati
+	- Cek hidup/mati, Inspeksi zombie, abaikan boneka/NPC Humanoid yang bukan zombie
+	- Auto Serang kembali memakai bidik kamera (Silent Aim terbukti tidak andal)
+	Baru di v2.1:
+	- Auto Serang tanpa gerak kamera (Silent Aim: peluru dibelokkan ke zombie)
+	- Mode Rekam: catat paket tembakan lengkap, cocokkan posisi/ID, log zombie mati dan uang
+	- Cek metode tembak (metode raycast apa yang dipakai game)
+	Dari v2:
+	- Auto Serang: tembak otomatis ke zombie (untuk cari uang)
+	- Spy dengan filter OTOMATIS: packet spam disembunyikan sendiri, teks animasi didekode
+	- Scan modul dan tombol UI memakai kata kunci bawaan, tanpa mengetik filter
+	- Auto Ready (opsional)
+
+	Hanya menarget zombie, bukan pemain. BELUM diuji di Roblox/Delta.
+]]
+
+local VERSION = "2.5.0"
+local PLACE_ID = 95671619445816
+local UNIVERSE_ID = 10774393358
+local UI_URL = "https://raw.githubusercontent.com/bismaaaa20-cloud/GUI/ui-restyle-redz/Main%20UI"
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local Lighting = game:GetService("Lighting")
+local StatsService = game:GetService("Stats")
+local VirtualUser = game:GetService("VirtualUser")
+local CoreGui = game:GetService("CoreGui")
+local GuiService = game:GetService("GuiService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local VIM = nil
+pcall(function()
+	VIM = game:GetService("VirtualInputManager")
+end)
+
+local LocalPlayer = Players.LocalPlayer
+local env = (getgenv and getgenv()) or _G
+
+if type(env.__OUTBREAK_HUB_STOP) == "function" then
+	pcall(env.__OUTBREAK_HUB_STOP)
+end
+
+----------------------------------------------------------------------
+-- State
+----------------------------------------------------------------------
+local alive = true
+local conns = {}
+local winRef, stats, con = nil, nil, nil
+local fireUntil, lastShotLog, flickUntil = 0, 0, 0
+local probe, probeUntil = {}, 0
+local moneyLabel, lastMoney, moneyText = nil, nil, "--"
+
+local Config = {
+	AutoAttack = false,
+	SilentAim = false,
+	SilentAlways = false,
+	Capture = false,
+	OnlyDetected = false,
+	StrictEnemy = false,
+	EspFriends = true,
+	AutoFarm = false,
+	AutoPlayAgain = false,
+	AFK24 = false,
+	Watchdog = true,
+	AutoRejoin = false,
+	RequeueURL = "",
+	LagLevel = 1,
+	NoRender3D = false,
+	FpsCap = 0,
+	SilentHook = false,
+	AutoAim = true,
+	AutoReload = true,
+	ReloadAt = 1,
+	Aim = false,
+	AutoFire = false,
+	FireMethod = "Tombol Fire",
+	FireRate = 0.12,
+	AutoReady = false,
+	AimPart = "Badan",
+	Priority = "Terdekat",
+	AimRange = 150,
+	AimFov = 200,
+	Smooth = 35,
+	WallCheck = true,
+	ShowFov = true,
+	Ignore = {},
+	ESP = false,
+	EspMax = 20,
+	EspRange = 300,
+	EspColor = Color3.fromRGB(255, 60, 60),
+	Speed = false,
+	SpeedValue = 24,
+	InfJump = false,
+	AntiAFK = true,
+	AntiLag = false,
+	SpyOn = false,
+	AutoFilter = true,
+	LogClick = true,
+	Marker = "pasang turret",
+	ClickIndex = 1,
+}
+
+local function farmOn()
+	return Config.AutoFarm or Config.AFK24
+end
+
+local MOD_KW = { "packet", "network", "build", "turret", "barricade", "buy", "shop", "place", "upgrade", "money", "cash", "defen", "wave", "economy", "currency", "store" }
+local UI_KW = { "turret", "barricade", "buy", "beli", "upgrade", "build", "place", "shop", "store", "ready", "deploy", "defen" }
+local BYTENET_PREFIX = "ReplicatedStorage.Assets.Modules.ThirdParty.ByteNetMax.system."
+
+local function track(c)
+	conns[#conns + 1] = c
+	return c
+end
+
+local function parseList(s)
+	local out = {}
+	for token in string.gmatch(s or "", "[^,]+") do
+		local t = token:match("^%s*(.-)%s*$"):lower()
+		if #t > 0 then
+			out[#out + 1] = t
+		end
+	end
+	return out
+end
+
+local function hasAny(text, kws)
+	local low = text:lower()
+	for _, k in ipairs(kws) do
+		if low:find(k, 1, true) then
+			return true
+		end
+	end
+	return false
+end
+
+local function guiParent()
+	local ok, h = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and h then
+		return h
+	end
+	local ok2 = pcall(function()
+		return CoreGui.Name
+	end)
+	if ok2 then
+		return CoreGui
+	end
+	return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local function notify(title, content, kind)
+	if winRef then
+		pcall(function()
+			winRef:Notify({ Title = title, Content = content, Type = kind or "info", Duration = 4 })
+		end)
+	end
+end
+
+local logBuf = {}
+local function logLine(s)
+	logBuf[#logBuf + 1] = s
+	if #logBuf > 600 then
+		table.remove(logBuf, 1)
+	end
+	if con then
+		pcall(con.Add, con, s)
+	end
+end
+
+local function copyLog()
+	if #logBuf == 0 then
+		notify("Log kosong", "Belum ada yang tercatat.", "warn")
+		return
+	end
+	local fn = setclipboard or toclipboard
+	if fn and pcall(fn, table.concat(logBuf, "\n")) then
+		notify("Tersalin", #logBuf .. " baris disalin.", "success")
+	else
+		notify("Gagal salin", "Pakai tombol Copy di console tab Log.", "warn")
+	end
+end
+
+----------------------------------------------------------------------
+-- Zombie registry
+----------------------------------------------------------------------
+local zombies = {}
+local zombieKeys = {}
+local friendN, deadSeen = 0, 0
+local lagApplied, lagBusy = false, false
+local lagLevelApplied = 0
+local weakK = { __mode = "k" }
+local lagOrig = {
+	shadows = Lighting.GlobalShadows,
+	fx = setmetatable({}, weakK),
+	post = setmetatable({}, weakK),
+	parts = setmetatable({}, weakK),
+	tex = setmetatable({}, weakK),
+}
+local lagTouch = nil
+
+local DEAD_KW = { "deadbody", "dead body", "corpse", "ragdoll" }
+
+local function rootOf(model)
+	return model.PrimaryPart or model:FindFirstChild("HumanoidRootPart") or model:FindFirstChildWhichIsA("BasePart")
+end
+
+-- Alasan zombie dianggap MATI, atau nil kalau masih HIDUP (pengecekan lengkap, dipakai tiap detik)
+local function deadReason(model)
+	if not model.Parent then
+		return "dihapus"
+	end
+	local hum = zombies[model]
+	if typeof(hum) == "Instance" then
+		if not hum.Parent then
+			return "humanoid hilang"
+		end
+		if hum.Health <= 0 then
+			return "health 0"
+		end
+		local okS, st = pcall(function()
+			return hum:GetState()
+		end)
+		if okS and st == Enum.HumanoidStateType.Dead then
+			return "state Dead"
+		end
+	end
+	if hasAny(model.Name, DEAD_KW) then
+		return "nama " .. model.Name
+	end
+	local pn = model.Parent.Name:lower()
+	if pn == "dead" or pn == "corpses" or pn == "bodies" or hasAny(pn, DEAD_KW) then
+		return "folder " .. model.Parent.Name
+	end
+	for _, a in ipairs({ "Dead", "IsDead", "Died" }) do
+		if model:GetAttribute(a) == true then
+			return "atribut " .. a
+		end
+	end
+	local hp = model:GetAttribute("Health")
+	if type(hp) == "number" and hp <= 0 then
+		return "atribut Health 0"
+	end
+	return nil
+end
+
+-- Pengecekan cepat untuk loop bidik/ESP (yang lengkap dijalankan purge tiap detik)
+local function quickAlive(model)
+	if not model.Parent then
+		return false
+	end
+	local hum = zombies[model]
+	if typeof(hum) == "Instance" and ((not hum.Parent) or hum.Health <= 0) then
+		return false
+	end
+	return true
+end
+
+local CollectionService = game:GetService("CollectionService")
+local classCache = {}
+local markedFriend, markedEnemy = {}, {}
+local FRIEND_KW = { "ally", "friend", "survivor", "guard", "soldier", "defender", "squad", "bot", "merchant", "vendor", "trader", "shopkeeper", "medic", "teman", "sekutu" }
+local ENEMY_KW = { "zomb", "infect", "walker", "runner", "crawler", "brute", "mutant", "boss", "tank", "bloater", "spitter", "special", "enemy", "hostile", "undead", "ghoul" }
+
+-- MUSUH / TEMAN / ? berdasarkan tanda manual, atribut, tag, nama, lalu nama folder
+local function classify(model)
+	local nm = model.Name:lower()
+	if markedFriend[nm] then
+		return "teman"
+	end
+	if markedEnemy[nm] or zombieKeys[nm] then
+		return "musuh"
+	end
+	local sources = { model }
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum then
+		sources[2] = hum
+	end
+	for _, src in ipairs(sources) do
+		for k, v in pairs(src:GetAttributes()) do
+			local key = tostring(k):lower()
+			if type(v) == "boolean" then
+				if v and (key == "friendly" or key == "ally" or key == "isally" or key == "isfriendly") then
+					return "teman"
+				end
+				if v and (key == "enemy" or key == "hostile" or key == "isenemy" or key == "iszombie") then
+					return "musuh"
+				end
+			elseif type(v) == "string" and (key == "team" or key == "faction" or key == "side" or key == "type" or key == "allegiance" or key == "role") then
+				local lv = v:lower()
+				if hasAny(lv, { "friend", "ally", "player", "survivor", "human", "squad", "defender" }) then
+					return "teman"
+				end
+				if hasAny(lv, { "zomb", "enemy", "infect", "hostile", "undead" }) then
+					return "musuh"
+				end
+			elseif (key == "owner" or key == "ownerid" or key == "owneruserid") and (v == LocalPlayer.UserId or v == LocalPlayer.Name) then
+				return "teman"
+			end
+		end
+	end
+	for _, tg in ipairs(CollectionService:GetTags(model)) do
+		if hasAny(tg, ENEMY_KW) then
+			return "musuh"
+		end
+		if hasAny(tg, FRIEND_KW) then
+			return "teman"
+		end
+	end
+	if hasAny(nm, ENEMY_KW) then
+		return "musuh"
+	end
+	if hasAny(nm, FRIEND_KW) then
+		return "teman"
+	end
+	local par = model.Parent
+	if par and par ~= Workspace then
+		if hasAny(par.Name, ENEMY_KW) then
+			return "musuh"
+		end
+		if hasAny(par.Name, FRIEND_KW) then
+			return "teman"
+		end
+	end
+	return "?"
+end
+
+local function classOf(model)
+	local e = classCache[model]
+	local now = os.clock()
+	if not e or now - e.t > 5 then
+		e = { c = classify(model), t = now }
+		classCache[model] = e
+	end
+	return e.c
+end
+
+local function register(hum)
+	local model = hum.Parent
+	if not model or not model:IsA("Model") or zombies[model] then
+		return
+	end
+	if Players:GetPlayerFromCharacter(model) then
+		return
+	end
+	zombies[model] = hum
+end
+
+local function registerModel(model)
+	if zombies[model] or not model:IsA("Model") then
+		return
+	end
+	if Players:GetPlayerFromCharacter(model) then
+		return
+	end
+	zombies[model] = model:FindFirstChildOfClass("Humanoid") or true
+end
+
+local function ignored(model)
+	local cls = classOf(model)
+	if cls == "teman" then
+		return true
+	end
+	if Config.StrictEnemy and cls ~= "musuh" then
+		return true
+	end
+	if Config.OnlyDetected and next(zombieKeys) and not zombieKeys[model.Name:lower()] then
+		return true
+	end
+	if #Config.Ignore == 0 then
+		return false
+	end
+	return hasAny(model.Name, Config.Ignore)
+end
+
+local function purge()
+	local n, died, friends = 0, 0, 0
+	for model in pairs(zombies) do
+		local why = deadReason(model)
+		if why then
+			if why ~= "dihapus" then
+				deadSeen += 1
+			end
+			if Config.Capture and model.Parent and died < 15 then
+				died += 1
+				logLine("[Mati] " .. model.Name .. " (" .. why .. ")")
+			end
+			zombies[model] = nil
+		elseif classOf(model) == "teman" then
+			friends += 1
+		elseif not ignored(model) then
+			n += 1
+		end
+	end
+	friendN = friends
+	return n
+end
+
+task.spawn(function()
+	local n = 0
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if not alive then
+			return
+		end
+		if d:IsA("Humanoid") then
+			register(d)
+		end
+		n += 1
+		if n % 1500 == 0 then
+			task.wait()
+		end
+	end
+end)
+
+track(Workspace.DescendantAdded:Connect(function(d)
+	if d:IsA("Humanoid") then
+		register(d)
+	elseif d:IsA("Model") and zombieKeys[d.Name:lower()] then
+		registerModel(d)
+	elseif lagApplied then
+		lagTouch(d, lagLevelApplied)
+	end
+end))
+
+----------------------------------------------------------------------
+-- Bidik
+----------------------------------------------------------------------
+local target = nil
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Exclude
+rayParams.IgnoreWater = true
+
+local function aimOn()
+	return Config.Aim or ((Config.AutoAttack or farmOn()) and Config.AutoAim and not Config.SilentAim)
+end
+
+local function silentOn()
+	return Config.SilentHook
+end
+
+local function fireOn()
+	return Config.AutoFire or Config.AutoAttack or farmOn()
+end
+
+local function aimPart(model, hum)
+	local mode = Config.AimPart
+	local p = nil
+	if mode == "Kepala" then
+		p = model:FindFirstChild("Head")
+	elseif mode == "Badan" then
+		p = model:FindFirstChild("UpperTorso") or model:FindFirstChild("Torso")
+	end
+	return p or rootOf(model)
+end
+
+local function visible(cam, char, part)
+	rayParams.FilterDescendantsInstances = { char }
+	local origin = cam.CFrame.Position
+	local okr, res = pcall(Workspace.Raycast, Workspace, origin, part.Position - origin, rayParams)
+	if not okr then
+		res = nil
+	end
+	if not res then
+		return true
+	end
+	local hm = res.Instance:FindFirstAncestorOfClass("Model")
+	return hm ~= nil and zombies[hm] ~= nil
+end
+
+local function selectTarget()
+	local cam = Workspace.CurrentCamera
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not (cam and root) then
+		target = nil
+		return
+	end
+	local center = cam.ViewportSize / 2
+	local cands = {}
+	for model, hum in pairs(zombies) do
+		if quickAlive(model) and not ignored(model) then
+			local part = aimPart(model, hum)
+			if part then
+				local dist = (part.Position - root.Position).Magnitude
+				if dist <= Config.AimRange then
+					local sp, on = cam:WorldToViewportPoint(part.Position)
+					if on then
+						local off = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+						if off <= Config.AimFov then
+							cands[#cands + 1] = { part = part, model = model, dist = dist, score = (Config.Priority == "Terdekat") and dist or off }
+						end
+					end
+				end
+			end
+		end
+	end
+	table.sort(cands, function(a, b)
+		return a.score < b.score
+	end)
+	target = nil
+	for i = 1, math.min(#cands, 8) do
+		local c = cands[i]
+		if (not Config.WallCheck) or visible(cam, char, c.part) then
+			target = c
+			break
+		end
+	end
+end
+
+pcall(function()
+	RunService:UnbindFromRenderStep("OBH_Aim")
+end)
+RunService:BindToRenderStep("OBH_Aim", Enum.RenderPriority.Camera.Value + 1, function()
+	if not alive then
+		return
+	end
+	local flick = os.clock() < flickUntil
+	if not (flick or aimOn()) then
+		return
+	end
+	local t = target
+	if not t or not t.part.Parent then
+		return
+	end
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return
+	end
+	local alpha = flick and 1 or math.clamp(1 - Config.Smooth / 100, 0.03, 1)
+	local pos = cam.CFrame.Position
+	cam.CFrame = cam.CFrame:Lerp(CFrame.new(pos, t.part.Position), alpha)
+end)
+
+local fovGui = Instance.new("ScreenGui")
+fovGui.Name = "OBH_FOV"
+fovGui.ResetOnSpawn = false
+fovGui.IgnoreGuiInset = true
+fovGui.DisplayOrder = 999
+pcall(function()
+	fovGui.Parent = guiParent()
+end)
+local fovFrame = Instance.new("Frame")
+fovFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+fovFrame.Position = UDim2.fromScale(0.5, 0.5)
+fovFrame.BackgroundTransparency = 1
+fovFrame.Visible = false
+fovFrame.Parent = fovGui
+local fovCorner = Instance.new("UICorner")
+fovCorner.CornerRadius = UDim.new(1, 0)
+fovCorner.Parent = fovFrame
+local fovStroke = Instance.new("UIStroke")
+fovStroke.Thickness = 1.5
+fovStroke.Color = Color3.fromRGB(255, 255, 255)
+fovStroke.Parent = fovFrame
+
+----------------------------------------------------------------------
+-- Auto tembak (ketuk virtual) + klik tombol
+----------------------------------------------------------------------
+local function clickButton(d)
+	if not d or not d.Parent then
+		return false
+	end
+	local fired = false
+	if firesignal then
+		for _, sig in ipairs({ "MouseButton1Click", "Activated" }) do
+			local ok = pcall(function()
+				firesignal(d[sig])
+			end)
+			fired = fired or ok
+		end
+	end
+	if not fired and getconnections then
+		pcall(function()
+			for _, c in ipairs(getconnections(d.MouseButton1Click)) do
+				c:Fire()
+				fired = true
+			end
+			for _, c in ipairs(getconnections(d.Activated)) do
+				c:Fire()
+				fired = true
+			end
+		end)
+	end
+	return fired
+end
+
+local function findFireButton()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local tc = pg and pg:FindFirstChild("TouchControls")
+	return tc and tc:FindFirstChild("Fire")
+end
+
+local function tap()
+	fireUntil = os.clock() + 0.3
+	local method = Config.FireMethod
+	if method == "Mouse executor" then
+		if mouse1press and mouse1release then
+			pcall(mouse1press)
+			task.wait(0.03)
+			pcall(mouse1release)
+			return true
+		end
+		return false
+	end
+	if not VIM then
+		return false
+	end
+	local x, y = nil, nil
+	if method == "Tombol Fire" then
+		local btn = findFireButton()
+		if btn and btn:IsA("GuiObject") then
+			local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+			local inset = (sg and sg.IgnoreGuiInset) and Vector2.new(0, 0) or GuiService:GetGuiInset()
+			x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2 + inset.X
+			y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2 + inset.Y
+		end
+	end
+	if not x then
+		local cam = Workspace.CurrentCamera
+		if not cam then
+			return false
+		end
+		x, y = cam.ViewportSize.X / 2, cam.ViewportSize.Y / 2
+	end
+	pcall(function()
+		VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+	end)
+	task.wait(0.03)
+	pcall(function()
+		VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+	end)
+	return true
+end
+
+local function tapGui(btn)
+	if not (VIM and btn and btn:IsA("GuiObject")) then
+		return false
+	end
+	local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+	local inset = (sg and sg.IgnoreGuiInset) and Vector2.new(0, 0) or GuiService:GetGuiInset()
+	local x = btn.AbsolutePosition.X + btn.AbsoluteSize.X / 2 + inset.X
+	local y = btn.AbsolutePosition.Y + btn.AbsoluteSize.Y / 2 + inset.Y
+	pcall(function()
+		VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+	end)
+	task.wait(0.05)
+	pcall(function()
+		VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+	end)
+	return true
+end
+
+local ammoLabel, reloadBtn = nil, nil
+local ammoScanT, reloadUntil, lastReload = 0, 0, 0
+
+-- Baca "peluru di magasin / cadangan" dari HUD (mis. "12 / 51")
+local function readAmmo()
+	if not (ammoLabel and ammoLabel.Parent) then
+		ammoLabel = nil
+		if os.clock() - ammoScanT < 3 then
+			return nil
+		end
+		ammoScanT = os.clock()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then
+			return nil
+		end
+		local best, bestScore = nil, -1
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Visible and d.Text:match("^%s*%d+%s*/%s*%d+%s*$") then
+				local path = d:GetFullName()
+				if not path:find("XevoraUI", 1, true) then
+					local score = hasAny(path, { "ammo", "mag", "weapon", "gun" }) and 2 or 1
+					if score > bestScore then
+						best, bestScore = d, score
+					end
+				end
+			end
+		end
+		ammoLabel = best
+		if not best then
+			return nil
+		end
+	end
+	local a, b = ammoLabel.Text:match("(%d+)%s*/%s*(%d+)")
+	if a then
+		return tonumber(a), tonumber(b)
+	end
+	return nil
+end
+
+local function findReloadBtn()
+	if reloadBtn and reloadBtn.Parent then
+		return reloadBtn
+	end
+	reloadBtn = nil
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if not pg then
+		return nil
+	end
+	for _, d in ipairs(pg:GetDescendants()) do
+		if d:IsA("TextButton") or d:IsA("ImageButton") then
+			local path = d:GetFullName()
+			if (not path:find("XevoraUI", 1, true)) and path:lower():find("reload", 1, true) then
+				reloadBtn = d
+				return d
+			end
+		end
+	end
+	return nil
+end
+
+local function doReload()
+	lastReload = os.clock()
+	reloadUntil = os.clock() + 2.2
+	local btn = findReloadBtn()
+	if btn and tapGui(btn) then
+		return "tombol " .. btn:GetFullName()
+	end
+	if VIM then
+		pcall(function()
+			VIM:SendKeyEvent(true, Enum.KeyCode.R, false, game)
+		end)
+		task.wait(0.05)
+		pcall(function()
+			VIM:SendKeyEvent(false, Enum.KeyCode.R, false, game)
+		end)
+		return "keyboard R (tombol Reload tidak ditemukan)"
+	end
+	return nil
+end
+
+local function pressKey(code)
+	if not VIM then
+		return false
+	end
+	pcall(function()
+		VIM:SendKeyEvent(true, code, false, game)
+	end)
+	task.wait(0.05)
+	pcall(function()
+		VIM:SendKeyEvent(false, code, false, game)
+	end)
+	return true
+end
+
+local function shown(d)
+	local cur = d
+	while cur and cur ~= game do
+		if cur:IsA("GuiObject") and not cur.Visible then
+			return false
+		end
+		if cur:IsA("ScreenGui") and not cur.Enabled then
+			return false
+		end
+		cur = cur.Parent
+	end
+	return true
+end
+
+local function buttonText(btn)
+	local parts = {}
+	if btn:IsA("TextButton") then
+		parts[#parts + 1] = btn.Text
+	end
+	for _, d in ipairs(btn:GetDescendants()) do
+		if d:IsA("TextLabel") or d:IsA("TextButton") then
+			parts[#parts + 1] = d.Text
+		end
+	end
+	return table.concat(parts, " "):lower()
+end
+
+-- Tombol berbayar / keluar match TIDAK pernah ditekan oleh Auto Farm
+local DENY_KW = { "r$", "robux", "hidup", "bonus", "undang", "lobi", "lobby", "revive", "invite", "beli", "buy", "gelombang" }
+local PLAYAGAIN_KW = { "mainkan lagi", "main kan lagi", "play again" }
+
+local function findPlayAgain()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local m = pg and pg:FindFirstChild("MatchUI")
+	if not m then
+		return nil
+	end
+	for _, d in ipairs(m:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and shown(d) then
+			local t = buttonText(d)
+			if hasAny(t, PLAYAGAIN_KW) and not hasAny(t, DENY_KW) and not d:GetFullName():lower():find("offers", 1, true) then
+				return d
+			end
+		end
+	end
+	return nil
+end
+
+local function findReady()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local m = pg and pg:FindFirstChild("MatchUI")
+	local h = m and m:FindFirstChild("Hud")
+	return h and h:FindFirstChild("Ready")
+end
+
+----------------------------------------------------------------------
+-- ESP
+----------------------------------------------------------------------
+local espFolder = Instance.new("Folder")
+espFolder.Name = "OBH_ESP"
+pcall(function()
+	espFolder.Parent = guiParent()
+end)
+local esp = {}
+
+local function espClear()
+	for m, h in pairs(esp) do
+		h:Destroy()
+		esp[m] = nil
+	end
+end
+
+local function espUpdate()
+	if not Config.ESP then
+		if next(esp) then
+			espClear()
+		end
+		return
+	end
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then
+		return
+	end
+	local list = {}
+	for model, hum in pairs(zombies) do
+		if quickAlive(model) and ((not ignored(model)) or (Config.EspFriends and classOf(model) == "teman")) then
+			local p = rootOf(model)
+			if p then
+				local d = (p.Position - root.Position).Magnitude
+				if d <= Config.EspRange then
+					list[#list + 1] = { model = model, d = d, cls = classOf(model) }
+				end
+			end
+		end
+	end
+	table.sort(list, function(a, b)
+		return a.d < b.d
+	end)
+	local keep = {}
+	for i = 1, math.min(#list, Config.EspMax) do
+		local m = list[i].model
+		local cls = list[i].cls
+		keep[m] = true
+		local h = esp[m]
+		if not h then
+			h = Instance.new("Highlight")
+			h.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			h.OutlineColor = Color3.new(1, 1, 1)
+			h.FillTransparency = 0.55
+			h.Adornee = m
+			h.Parent = espFolder
+			esp[m] = h
+		end
+		h.FillColor = (cls == "teman" and Color3.fromRGB(60, 255, 100)) or (cls == "?" and Color3.fromRGB(255, 220, 60)) or Config.EspColor
+	end
+	for m, h in pairs(esp) do
+		if not keep[m] then
+			h:Destroy()
+			esp[m] = nil
+		end
+	end
+end
+
+----------------------------------------------------------------------
+-- Gerak, Anti-AFK, Anti-lag
+----------------------------------------------------------------------
+local appliedSpeed, origSpeed, frames = false, nil, 0
+
+track(RunService.Heartbeat:Connect(function()
+	frames += 1
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if not hum then
+		return
+	end
+	if Config.Speed then
+		if not appliedSpeed then
+			origSpeed = hum.WalkSpeed
+			appliedSpeed = true
+		end
+		hum.WalkSpeed = Config.SpeedValue
+	elseif appliedSpeed then
+		hum.WalkSpeed = origSpeed or 16
+		appliedSpeed = false
+	end
+end))
+
+track(LocalPlayer.CharacterAdded:Connect(function()
+	appliedSpeed = false
+	origSpeed = nil
+end))
+
+track(UserInputService.JumpRequest:Connect(function()
+	if not Config.InfJump then
+		return
+	end
+	local char = LocalPlayer.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if hum then
+		hum:ChangeState(Enum.HumanoidStateType.Jumping)
+	end
+end))
+
+track(LocalPlayer.Idled:Connect(function()
+	if not Config.AntiAFK then
+		return
+	end
+	pcall(function()
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end)
+end))
+
+local LAG_FX = { ParticleEmitter = true, Trail = true, Beam = true, Smoke = true, Fire = true, Sparkles = true }
+local LAG_POST = { BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true }
+
+lagTouch = function(d, level)
+	local cls = d.ClassName
+	if LAG_FX[cls] then
+		if d.Enabled then
+			lagOrig.fx[d] = true
+			d.Enabled = false
+		end
+	elseif level >= 2 and d:IsA("BasePart") then
+		local char = LocalPlayer.Character
+		if not lagOrig.parts[d] and d ~= Workspace.Terrain and not (char and d:IsDescendantOf(char)) then
+			lagOrig.parts[d] = { d.Material, d.Reflectance, d.CastShadow }
+			d.Material = Enum.Material.SmoothPlastic
+			d.Reflectance = 0
+			d.CastShadow = false
+		end
+	elseif level >= 3 and (cls == "Decal" or cls == "Texture") then
+		if not lagOrig.tex[d] then
+			lagOrig.tex[d] = d.Transparency
+			d.Transparency = 1
+		end
+	end
+end
+
+local function lagWanted()
+	return Config.AntiLag or Config.AFK24
+end
+
+local function lagLevelWanted()
+	if Config.AFK24 then
+		return math.max(3, Config.LagLevel)
+	end
+	return Config.LagLevel
+end
+
+local function lagApply()
+	local level = lagLevelWanted()
+	lagApplied = true
+	lagLevelApplied = level
+	lagOrig.shadows = Lighting.GlobalShadows
+	Lighting.GlobalShadows = false
+	for _, e in ipairs(Lighting:GetChildren()) do
+		if LAG_POST[e.ClassName] and e.Enabled then
+			lagOrig.post[e] = true
+			e.Enabled = false
+		end
+	end
+	if level >= 2 then
+		pcall(function()
+			lagOrig.quality = settings().Rendering.QualityLevel
+			settings().Rendering.QualityLevel = Enum.QualityLevel.Level01
+		end)
+		pcall(function()
+			local t = Workspace.Terrain
+			lagOrig.water = { t.WaterWaveSize, t.WaterReflectance }
+			t.WaterWaveSize = 0
+			t.WaterReflectance = 0
+		end)
+	end
+	local n = 0
+	for _, d in ipairs(Workspace:GetDescendants()) do
+		if not lagApplied then
+			return
+		end
+		lagTouch(d, level)
+		n += 1
+		if n % 1200 == 0 then
+			task.wait()
+		end
+	end
+end
+
+local function lagRestore()
+	lagApplied = false
+	Lighting.GlobalShadows = lagOrig.shadows
+	for d in pairs(lagOrig.fx) do
+		if d.Parent then
+			d.Enabled = true
+		end
+		lagOrig.fx[d] = nil
+	end
+	for e in pairs(lagOrig.post) do
+		if e.Parent then
+			e.Enabled = true
+		end
+		lagOrig.post[e] = nil
+	end
+	for d, v in pairs(lagOrig.parts) do
+		if d.Parent then
+			d.Material = v[1]
+			d.Reflectance = v[2]
+			d.CastShadow = v[3]
+		end
+		lagOrig.parts[d] = nil
+	end
+	for d, tr in pairs(lagOrig.tex) do
+		if d.Parent then
+			d.Transparency = tr
+		end
+		lagOrig.tex[d] = nil
+	end
+	if lagOrig.quality then
+		pcall(function()
+			settings().Rendering.QualityLevel = lagOrig.quality
+		end)
+		lagOrig.quality = nil
+	end
+	if lagOrig.water then
+		pcall(function()
+			Workspace.Terrain.WaterWaveSize = lagOrig.water[1]
+			Workspace.Terrain.WaterReflectance = lagOrig.water[2]
+		end)
+		lagOrig.water = nil
+	end
+end
+
+local render3dOff, capApplied = false, 0
+local function renderReconcile()
+	local wantOff = Config.NoRender3D or Config.AFK24
+	if wantOff ~= render3dOff then
+		render3dOff = wantOff
+		pcall(function()
+			RunService:Set3dRenderingEnabled(not wantOff)
+		end)
+	end
+	local cap = Config.AFK24 and 20 or Config.FpsCap
+	if cap ~= capApplied then
+		capApplied = cap
+		if setfpscap then
+			pcall(setfpscap, cap > 0 and cap or 60)
+		end
+	end
+end
+
+local function ping()
+	local ok, v = pcall(function()
+		return StatsService.Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+	return ok and math.floor(v) or 0
+end
+
+----------------------------------------------------------------------
+-- Serializer + Spy dengan filter otomatis
+----------------------------------------------------------------------
+local function hexOf(s)
+	return (s:gsub(".", function(c)
+		return string.format("%02x", c:byte())
+	end))
+end
+
+local function shortPath(p)
+	if p:sub(1, #BYTENET_PREFIX) == BYTENET_PREFIX then
+		return "ByteNet." .. p:sub(#BYTENET_PREFIX + 1)
+	end
+	return p
+end
+
+-- Format teks terlihat di log: [id u16][panjang u16][teks]...
+local function decodeText(b)
+	local len = buffer.len(b)
+	if len < 5 then
+		return nil
+	end
+	local n = buffer.readu16(b, 2)
+	if n < 2 or n > 40 or 4 + n > len then
+		return nil
+	end
+	local s = buffer.readstring(b, 4, n)
+	if s:match("^[%w_%- ]+$") then
+		return s
+	end
+	return nil
+end
+
+local function ser(v, depth)
+	local t = typeof(v)
+	if t == "string" then
+		if #v > 60 then
+			return '"' .. v:sub(1, 60) .. '..."'
+		end
+		return '"' .. v .. '"'
+	elseif t == "number" or t == "boolean" or t == "nil" then
+		return tostring(v)
+	elseif t == "Instance" then
+		return v.ClassName .. "(" .. v:GetFullName() .. ")"
+	elseif t == "buffer" then
+		local len = buffer.len(v)
+		local head = buffer.readstring(v, 0, math.min(len, 48))
+		local txt = decodeText(v)
+		return "buffer[" .. len .. "]=" .. hexOf(head) .. (len > 48 and "..." or "") .. (txt and (' "' .. txt .. '"') or "")
+	elseif t == "table" then
+		if depth >= 2 then
+			return "{...}"
+		end
+		local parts, n = {}, 0
+		for k, val in pairs(v) do
+			n += 1
+			if n > 8 then
+				parts[#parts + 1] = "..."
+				break
+			end
+			parts[#parts + 1] = "[" .. ser(k, depth + 1) .. "]=" .. ser(val, depth + 1)
+		end
+		return "{" .. table.concat(parts, ", ") .. "}"
+	end
+	return t .. "(" .. tostring(v) .. ")"
+end
+
+local capN, capT = 0, 0
+local RAYM = {
+	Raycast = true,
+	FindPartOnRay = true,
+	FindPartOnRayWithIgnoreList = true,
+	FindPartOnRayWithWhitelist = true,
+	ViewportPointToRay = true,
+	ScreenPointToRay = true,
+}
+
+local function silentPart()
+	if not silentOn() then
+		return nil
+	end
+	if not (Config.SilentAlways or os.clock() < fireUntil) then
+		return nil
+	end
+	local t = target
+	if t and t.part.Parent then
+		return t.part
+	end
+	return nil
+end
+
+local function refsNow()
+	local list = {}
+	local function addv(name, v)
+		list[#list + 1] = { name .. ".x", v.X }
+		list[#list + 1] = { name .. ".y", v.Y }
+		list[#list + 1] = { name .. ".z", v.Z }
+	end
+	local char = LocalPlayer.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local cam = Workspace.CurrentCamera
+	if root then
+		addv("saya", root.Position)
+	end
+	if cam then
+		addv("kamera", cam.CFrame.Position)
+		addv("arah", cam.CFrame.LookVector)
+	end
+	local t = target
+	if t and t.part.Parent then
+		addv("target", t.part.Position)
+	end
+	return list
+end
+
+-- Cari float yang cocok dengan posisi/arah dan u16 yang cocok dengan nama (ID) zombie
+local function locate(buf)
+	local rs = refsNow()
+	local len = buffer.len(buf)
+	local found = {}
+	local t = target
+	local zid = t and t.model and tonumber(t.model.Name) or nil
+	for off = 0, len - 4 do
+		local v = buffer.readf32(buf, off)
+		if v == v and math.abs(v) < 100000 then
+			for _, r in ipairs(rs) do
+				local ref = r[2]
+				local tol = math.abs(ref) > 1.5 and 0.5 or 0.02
+				if math.abs(ref) > 0.2 and math.abs(v - ref) <= tol then
+					found[#found + 1] = string.format("%d:%s", off, r[1])
+					break
+				end
+			end
+		end
+		if zid and zid > 0 and buffer.readu16(buf, off) == zid then
+			found[#found + 1] = string.format("%d:id(u16)", off)
+		end
+		if #found >= 24 then
+			break
+		end
+	end
+	return found
+end
+
+local sigCount, noise = {}, {}
+local skipped = 0
+local hookInstalled, oldNamecall = false, nil
+
+local function sigOf(path, args)
+	local a = args[1]
+	if typeof(a) == "buffer" then
+		local len = buffer.len(a)
+		return path .. "|" .. hexOf(buffer.readstring(a, 0, math.min(len, 3))) .. "/" .. len
+	end
+	return path .. "|" .. ser(a, 1)
+end
+
+local function onRemote(inst, method, args)
+	pcall(function()
+		if not (alive and Config.SpyOn) then
+			return
+		end
+		if typeof(inst) ~= "Instance" then
+			return
+		end
+		if inst.ClassName == "UnreliableRemoteEvent" then
+			skipped += 1
+			return
+		end
+		local path = shortPath(inst:GetFullName())
+		local sig = sigOf(path, args)
+		local a1 = args[1]
+		if Config.Capture and typeof(a1) == "buffer" and buffer.len(a1) >= 30 then
+			local now0 = os.clock()
+			if now0 - capT > 5 then
+				capT = now0
+				capN = 0
+			end
+			capN += 1
+			if capN <= 30 then
+				local len = buffer.len(a1)
+				logLine(string.format("[Rekam] %s len=%d hex=%s%s", path, len, hexOf(buffer.readstring(a1, 0, math.min(len, 160))), len > 160 and "..." or ""))
+				local found = locate(a1)
+				if #found > 0 then
+					logLine("  cocok(offset:nilai): " .. table.concat(found, ", "))
+				end
+			end
+			return
+		end
+		if Config.AutoFilter then
+			local now = os.clock()
+			local s = sigCount[sig]
+			if not s or now - s.t0 > 2 then
+				s = { t0 = now, n = 0 }
+				sigCount[sig] = s
+			end
+			s.n += 1
+			if noise[sig] or s.n > 6 then
+				if not noise[sig] then
+					noise[sig] = true
+					logLine("[Auto-filter] spam disembunyikan: " .. sig)
+				end
+				skipped += 1
+				return
+			end
+		end
+		local parts = {}
+		for i = 1, args.n do
+			parts[#parts + 1] = ser(args[i], 0)
+		end
+		logLine(method .. " " .. path .. " (" .. table.concat(parts, ", ") .. ")")
+	end)
+end
+
+local function installHook()
+	if hookInstalled then
+		return true
+	end
+	if not (hookmetamethod and getnamecallmethod) then
+		return false
+	end
+	local wrap = newcclosure or function(f)
+		return f
+	end
+	local ok = pcall(function()
+		oldNamecall = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+			local m = getnamecallmethod()
+			if m == "FireServer" or m == "InvokeServer" then
+				if Config.SpyOn and alive then
+					task.defer(onRemote, self, m, table.pack(...))
+				end
+			elseif RAYM[m] and alive and not (checkcaller and checkcaller()) then
+				if probeUntil > os.clock() then
+					probe[m] = (probe[m] or 0) + 1
+				end
+				local part = silentPart()
+				if part then
+					local pos = part.Position
+					if m == "Raycast" then
+						local origin, dir = ...
+						if self == Workspace and typeof(origin) == "Vector3" and typeof(dir) == "Vector3" and (pos - origin).Magnitude > 0.05 then
+							return oldNamecall(self, origin, (pos - origin).Unit * dir.Magnitude, select(3, ...))
+						end
+					elseif m == "ViewportPointToRay" or m == "ScreenPointToRay" then
+						local ray = oldNamecall(self, ...)
+						if self == Workspace.CurrentCamera and typeof(ray) == "Ray" and (pos - ray.Origin).Magnitude > 0.05 then
+							return Ray.new(ray.Origin, (pos - ray.Origin).Unit * ray.Direction.Magnitude)
+						end
+						return ray
+					else
+						local ray = ...
+						if typeof(ray) == "Ray" and (pos - ray.Origin).Magnitude > 0.05 then
+							return oldNamecall(self, Ray.new(ray.Origin, (pos - ray.Origin).Unit * ray.Direction.Magnitude), select(2, ...))
+						end
+					end
+				end
+			end
+			return oldNamecall(self, ...)
+		end))
+	end)
+	hookInstalled = ok and oldNamecall ~= nil
+	return hookInstalled
+end
+
+track(UserInputService.InputBegan:Connect(function(input)
+	if not (alive and Config.LogClick and Config.SpyOn) then
+		return
+	end
+	local ut = input.UserInputType
+	if ut ~= Enum.UserInputType.MouseButton1 and ut ~= Enum.UserInputType.Touch then
+		return
+	end
+	pcall(function()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then
+			return
+		end
+		local shown = 0
+		for _, o in ipairs(pg:GetGuiObjectsAtPosition(input.Position.X, input.Position.Y)) do
+			if o:IsA("TextButton") or o:IsA("ImageButton") then
+				local text = o:IsA("TextButton") and o.Text or ""
+				local name = o:GetFullName()
+				if not name:find("TouchGui", 1, true) and not name:find("XevoraUI", 1, true) then
+					logLine('[Ketuk] ' .. name .. ' | "' .. text:sub(1, 30) .. '"')
+					shown += 1
+				end
+				if shown >= 2 then
+					break
+				end
+			end
+		end
+	end)
+end))
+
+----------------------------------------------------------------------
+-- Pemindai (kata kunci bawaan)
+----------------------------------------------------------------------
+local uiHits = {}
+
+local function dumpValue(v)
+	local t = type(v)
+	if t == "function" then
+		return "fn"
+	elseif t == "table" then
+		local n = 0
+		for _ in pairs(v) do
+			n += 1
+		end
+		return "{" .. n .. " isi}"
+	end
+	return t .. ":" .. tostring(v):sub(1, 30)
+end
+
+local function scanModules(doRequire)
+	local n, shown = 0, 0
+	for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
+		if d:IsA("ModuleScript") then
+			local path = d:GetFullName()
+			local skip = doRequire and (path:find("ThirdParty", 1, true) ~= nil)
+			if hasAny(path, MOD_KW) and not skip then
+				n += 1
+				if shown < 150 then
+					shown += 1
+					logLine("[Modul] " .. path)
+					if doRequire then
+						local ok, res = pcall(require, d)
+						if ok and type(res) == "table" then
+							local keys = {}
+							for k, v in pairs(res) do
+								keys[#keys + 1] = tostring(k) .. "=" .. dumpValue(v)
+								if #keys >= 40 then
+									keys[#keys + 1] = "..."
+									break
+								end
+							end
+							table.sort(keys)
+							logLine("  isi: " .. table.concat(keys, ", "))
+						elseif ok then
+							logLine("  isi: " .. dumpValue(res))
+						else
+							logLine("  gagal require: " .. tostring(res):sub(1, 80))
+						end
+					end
+				end
+			end
+		end
+	end
+	logLine(string.format("[Modul] %d cocok (maks 150 ditampilkan)", n))
+end
+
+local function scanGC()
+	if not getgc then
+		logLine("[GC] Executor tidak punya getgc.")
+		return
+	end
+	local hits = 0
+	local wanted = { send = true, listen = true, sendto = true, fire = true, invoke = true }
+	pcall(function()
+		for _, t in ipairs(getgc(true)) do
+			if type(t) == "table" then
+				local keys, has = {}, false
+				for k, v in pairs(t) do
+					if type(k) == "string" then
+						keys[#keys + 1] = k
+						if wanted[k:lower()] and type(v) == "function" then
+							has = true
+						end
+					end
+					if #keys > 30 then
+						break
+					end
+				end
+				if has then
+					hits += 1
+					if hits <= 40 then
+						table.sort(keys)
+						logLine("[GC] {" .. table.concat(keys, ",") .. "}")
+					end
+				end
+			end
+		end
+	end)
+	logLine(string.format("[GC] %d tabel mirip packet (eksperimen)", hits))
+end
+
+local function scanUI(all)
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if not pg then
+		logLine("[UI] PlayerGui tidak ditemukan.")
+		return
+	end
+	table.clear(uiHits)
+	local n = 0
+	for _, d in ipairs(pg:GetDescendants()) do
+		local isBtn = d:IsA("TextButton") or d:IsA("ImageButton")
+		local isTxt = d:IsA("TextLabel")
+		if isBtn or (isTxt and not all) then
+			local text = (d:IsA("TextButton") or isTxt) and d.Text or ""
+			local path = d:GetFullName()
+			local skip = path:find("XevoraUI", 1, true) or path:find("TouchGui", 1, true)
+			if (not skip) and (all or hasAny(path .. " " .. text, UI_KW)) then
+				n += 1
+				if n <= 150 then
+					uiHits[n] = d
+					logLine(string.format('[%d] %s %s | "%s" | tampil=%s', n, d.ClassName, path, text:sub(1, 40), tostring(d.Visible)))
+				end
+			end
+		end
+	end
+	logLine(string.format("[UI] %d cocok (maks 150). Isi nomor di tab Alat lalu Klik.", n))
+end
+
+local function clickIndex(i)
+	local d = uiHits[i]
+	if not d or not d.Parent then
+		logLine("[Klik] nomor " .. tostring(i) .. " tidak ada. Scan UI dulu.")
+		return
+	end
+	if not (d:IsA("TextButton") or d:IsA("ImageButton")) then
+		logLine("[Klik] nomor " .. i .. " bukan tombol.")
+		return
+	end
+	logLine("[Klik] " .. d:GetFullName() .. (clickButton(d) and " -> sinyal dikirim" or " -> executor tidak mendukung firesignal/getconnections"))
+end
+
+----------------------------------------------------------------------
+-- Stop
+----------------------------------------------------------------------
+local function describeModel(model)
+	logLine("[Inspeksi] " .. model:GetFullName() .. " (" .. model.ClassName .. ")")
+	local hum = model:FindFirstChildOfClass("Humanoid")
+	if hum then
+		logLine(string.format("  Humanoid: hp=%s/%s state=%s speed=%s", tostring(hum.Health), tostring(hum.MaxHealth), tostring(hum:GetState()), tostring(hum.WalkSpeed)))
+	else
+		logLine("  Tidak ada Humanoid")
+	end
+	local root = rootOf(model)
+	local char = LocalPlayer.Character
+	local me = char and char:FindFirstChild("HumanoidRootPart")
+	if root and me then
+		logLine(string.format("  Akar: %s jarak=%.1f anchored=%s", root.Name, (root.Position - me.Position).Magnitude, tostring(root.Anchored)))
+	end
+	local names = {}
+	for _, c in ipairs(model:GetChildren()) do
+		names[#names + 1] = c.Name .. ":" .. c.ClassName
+		if #names >= 24 then
+			names[#names + 1] = "..."
+			break
+		end
+	end
+	logLine("  Isi: " .. table.concat(names, ", "))
+	local attrs = {}
+	for k, v in pairs(model:GetAttributes()) do
+		attrs[#attrs + 1] = k .. "=" .. tostring(v)
+	end
+	table.sort(attrs)
+	logLine("  Atribut: " .. (#attrs > 0 and table.concat(attrs, ", ") or "-"))
+	local tags = game:GetService("CollectionService"):GetTags(model)
+	logLine("  Tag: " .. (#tags > 0 and table.concat(tags, ", ") or "-"))
+	local why = deadReason(model)
+	logLine("  Status: " .. (why and ("MATI (" .. why .. ")") or "HIDUP"))
+end
+
+local function nearestToCrosshair()
+	local cam = Workspace.CurrentCamera
+	if not cam then
+		return nil
+	end
+	local center = cam.ViewportSize / 2
+	local best, bd = nil, 450
+	for model in pairs(zombies) do
+		if quickAlive(model) then
+			local r = rootOf(model)
+			if r then
+				local sp, on = cam:WorldToViewportPoint(r.Position)
+				if on then
+					local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+					if d < bd then
+						best, bd = model, d
+					end
+				end
+			end
+		end
+	end
+	return best
+end
+
+local function markNearest(kind)
+	local m = nearestToCrosshair()
+	if not m then
+		logLine("[Tandai] tidak ada NPC di sekitar crosshair. Arahkan crosshair ke NPC dulu.")
+		return
+	end
+	local nm = m.Name:lower()
+	if kind == "teman" then
+		markedFriend[nm] = true
+		markedEnemy[nm] = nil
+	else
+		markedEnemy[nm] = true
+		markedFriend[nm] = nil
+	end
+	table.clear(classCache)
+	logLine(string.format("[Tandai] '%s' -> %s (berlaku untuk semua NPC bernama sama)", m.Name, string.upper(kind)))
+end
+
+local function scanNPC()
+	local groups = {}
+	for model in pairs(zombies) do
+		local g = groups[model.Name]
+		if not g then
+			g = { name = model.Name, n = 0, dead = 0, cls = classOf(model), sample = model }
+			groups[model.Name] = g
+		end
+		if deadReason(model) == nil then
+			g.n += 1
+		else
+			g.dead += 1
+		end
+	end
+	local list = {}
+	for _, g in pairs(groups) do
+		list[#list + 1] = g
+	end
+	table.sort(list, function(a, b)
+		return a.n > b.n
+	end)
+	if #list == 0 then
+		logLine("[NPC] belum ada NPC terdaftar.")
+		return
+	end
+	for _, g in ipairs(list) do
+		local hum = g.sample:FindFirstChildOfClass("Humanoid")
+		local attrs = {}
+		for k, v in pairs(g.sample:GetAttributes()) do
+			attrs[#attrs + 1] = k .. "=" .. tostring(v)
+			if #attrs >= 8 then
+				break
+			end
+		end
+		logLine(string.format("[NPC] %s | hidup=%d mati=%d | %s | hp=%s | induk=%s | atribut=%s", g.name, g.n, g.dead, string.upper(g.cls), hum and tostring(hum.MaxHealth) or "-", g.sample.Parent and g.sample.Parent.Name or "?", #attrs > 0 and table.concat(attrs, ",") or "-"))
+	end
+	logLine("[NPC] MUSUH ditarget, TEMAN diabaikan, ? belum pasti (ditarget). Koreksi: arahkan crosshair ke NPC lalu tekan Tandai.")
+end
+
+local SKIP_KW = { "deadbody", "debris", "shell", "casing", "bullet", "effect", "gib", "ragdoll", "corpse" }
+local ZOMBIE_KW = { "zomb", "infect", "walker", "runner", "crawler", "enemy", "mob", "boss", "special" }
+
+local function watchSpawns(secs)
+	local groups = {}
+	local c = Workspace.DescendantAdded:Connect(function(d)
+		if d:IsA("Model") and not Players:GetPlayerFromCharacter(d) then
+			local key = d.Name .. " @ " .. (d.Parent and d.Parent:GetFullName() or "?")
+			local g = groups[key]
+			if not g then
+				g = { n = 0, sample = d, name = d.Name, key = key }
+				groups[key] = g
+			end
+			g.n += 1
+		end
+	end)
+	logLine("[Pantau] mulai " .. secs .. " detik. Pastikan wave berjalan dan zombie muncul...")
+	task.delay(secs, function()
+		c:Disconnect()
+		local list = {}
+		for _, g in pairs(groups) do
+			list[#list + 1] = g
+		end
+		table.sort(list, function(a, b)
+			return a.n > b.n
+		end)
+		if #list == 0 then
+			logLine("[Pantau] tidak ada model baru. Ulangi saat wave sedang jalan.")
+			return
+		end
+		local best, bestScore = nil, 0
+		for i, g in ipairs(list) do
+			local hasHum = g.sample.Parent ~= nil and g.sample:FindFirstChildOfClass("Humanoid") ~= nil
+			local kw = hasAny(g.name, ZOMBIE_KW)
+			if i <= 8 then
+				logLine(string.format("[Spawn] n=%d %s | humanoid=%s nama-zombie=%s", g.n, g.key, tostring(hasHum), tostring(kw)))
+			end
+			if not hasAny(g.name, SKIP_KW) and (g.n >= 3 or kw) then
+				local score = g.n + (hasHum and 50 or 0) + (kw and 100 or 0)
+				if score > bestScore then
+					best, bestScore = g, score
+				end
+			end
+		end
+		if not best then
+			logLine("[Pantau] belum ada kelompok yang cocok sebagai zombie. Kirim log ini ke Claude.")
+			return
+		end
+		zombieKeys[best.name:lower()] = true
+		local cnt = 0
+		for _, d in ipairs(Workspace:GetDescendants()) do
+			if d:IsA("Model") and d.Name:lower() == best.name:lower() then
+				registerModel(d)
+				cnt += 1
+			end
+		end
+		logLine(string.format('[Pantau] zombie asli dianggap: "%s" (%d model sekarang di Workspace)', best.name, cnt))
+		if best.sample.Parent then
+			describeModel(best.sample)
+		end
+	end)
+end
+
+local function inspectNearest()
+	local char = LocalPlayer.Character
+	local me = char and char:FindFirstChild("HumanoidRootPart")
+	local best, bd = nil, math.huge
+	for model in pairs(zombies) do
+		local r = rootOf(model)
+		if r and me and not ignored(model) then
+			local d = (r.Position - me.Position).Magnitude
+			if d < bd then
+				best, bd = model, d
+			end
+		end
+	end
+	if best then
+		describeModel(best)
+	else
+		logLine("[Inspeksi] belum ada zombie terdaftar. Jalankan Pantau Spawn dulu.")
+	end
+end
+
+local function checkAlive()
+	local nAlive, nDead = 0, 0
+	local reasons = {}
+	for model in pairs(zombies) do
+		local why = deadReason(model)
+		if why then
+			nDead += 1
+			reasons[why] = (reasons[why] or 0) + 1
+		else
+			nAlive += 1
+		end
+	end
+	local parts = {}
+	for k, v in pairs(reasons) do
+		parts[#parts + 1] = k .. "=" .. v
+	end
+	table.sort(parts)
+	logLine(string.format("[Cek] terdaftar hidup=%d mati=%d %s", nAlive, nDead, table.concat(parts, ", ")))
+	local keys = {}
+	for k in pairs(zombieKeys) do
+		keys[#keys + 1] = k
+	end
+	logLine("[Cek] nama zombie terdeteksi: " .. (#keys > 0 and table.concat(keys, ", ") or "belum ada (pakai semua Humanoid)"))
+end
+
+local moneyScanT = 0
+local function updateMoney()
+	if not (moneyLabel and moneyLabel.Parent) then
+		moneyLabel = nil
+		if os.clock() - moneyScanT < 5 then
+			return
+		end
+		moneyScanT = os.clock()
+		local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+		if not pg then
+			return
+		end
+		local best, bestScore = nil, -1
+		for _, d in ipairs(pg:GetDescendants()) do
+			if d:IsA("TextLabel") and d.Text:match("^%$%s*[%d,%.]+$") then
+				local score = hasAny(d:GetFullName(), { "balance", "money", "cash", "coin" }) and 2 or 1
+				if score > bestScore then
+					best, bestScore = d, score
+				end
+			end
+		end
+		moneyLabel = best
+		if not best then
+			moneyText = "--"
+			return
+		end
+	end
+	moneyText = moneyLabel.Text
+	local num = tonumber((moneyLabel.Text:gsub("[^%d]", "")))
+	if num and lastMoney and num ~= lastMoney and Config.Capture then
+		logLine(string.format("[Uang] %d -> %d (%+d)", lastMoney, num, num - lastMoney))
+	end
+	lastMoney = num or lastMoney
+end
+
+local function stop()
+	alive = false
+	pcall(function()
+		RunService:Set3dRenderingEnabled(true)
+	end)
+	if capApplied ~= 0 and setfpscap then
+		pcall(setfpscap, 60)
+	end
+	pcall(function()
+		RunService:UnbindFromRenderStep("OBH_Aim")
+	end)
+	for _, c in ipairs(conns) do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	espClear()
+	pcall(function()
+		espFolder:Destroy()
+	end)
+	pcall(function()
+		fovGui:Destroy()
+	end)
+	if lagApplied then
+		lagRestore()
+	end
+	if appliedSpeed then
+		local char = LocalPlayer.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum then
+			hum.WalkSpeed = origSpeed or 16
+		end
+	end
+	if winRef then
+		pcall(function()
+			winRef:Destroy()
+		end)
+	end
+	env.__OUTBREAK_HUB_STOP = nil
+end
+env.__OUTBREAK_HUB_STOP = stop
+
+----------------------------------------------------------------------
+-- UI (XevoraUI)
+----------------------------------------------------------------------
+local okLib, Library = pcall(function()
+	return loadstring(game:HttpGet(UI_URL))()
+end)
+if not okLib or type(Library) ~= "table" then
+	warn("[OutbreakHub] Gagal memuat XevoraUI: " .. tostring(Library))
+	stop()
+	return
+end
+
+local win = Library:CreateWindow({
+	Title = "XevoraHub",
+	SubTitle = "Outbreak (Wabah)",
+	ToggleKey = Enum.KeyCode.RightControl,
+})
+winRef = win
+
+local function add(page, method, opts)
+	local fn = page and page[method]
+	if type(fn) ~= "function" then
+		warn("[OutbreakHub] API tidak ada: " .. method)
+		return nil
+	end
+	local ok, res = pcall(fn, page, opts)
+	if not ok then
+		warn("[OutbreakHub] " .. method .. " gagal: " .. tostring(res))
+		return nil
+	end
+	return res
+end
+
+local function toggle(page, name, desc, flag, default, cb)
+	return add(page, "AddToggle", { Name = name, Desc = desc, Flag = flag, Default = default, Callback = cb })
+end
+
+local function slider(page, name, min, max, inc, default, suffix, flag, cb)
+	return add(page, "AddSlider", {
+		Name = name, Min = min, Max = max, Increment = inc, Default = default, Suffix = suffix, Flag = flag, Callback = cb,
+	})
+end
+
+if game.GameId ~= UNIVERSE_ID and game.PlaceId ~= PLACE_ID then
+	notify("Game berbeda", "Script ini untuk OUTBREAK (Wabah) versi game.", "warn")
+end
+
+local main = win:AddTab({ Name = "Utama" })
+local aimTab = win:AddTab({ Name = "Bidik" })
+local visTab = win:AddTab({ Name = "Visual" })
+local toolTab = win:AddTab({ Name = "Alat" })
+local logTab = win:AddTab({ Name = "Log" })
+
+-- Utama
+stats = add(main, "AddStats", {
+	{ Label = "Zombie", Value = "0" },
+	{ Label = "FPS", Value = "--" },
+	{ Label = "Ping", Value = "--" },
+	{ Label = "Spam", Value = "0" },
+	{ Label = "Uang", Value = "--" },
+	{ Label = "Mati", Value = "0" },
+	{ Label = "Teman", Value = "0" },
+	{ Label = "Putaran", Value = "0" },
+	{ Label = "Hasil", Value = "0" },
+})
+add(main, "AddSection", "Cari Uang")
+toggle(main, "Mode AFK 24 jam", "Auto Farm + booster level 3 + render 3D mati + batas FPS 20 + watchdog + rejoin otomatis. Spy dimatikan otomatis.", "ob_afk24", false, function(v)
+	Config.AFK24 = v
+end)
+toggle(main, "Auto Farm", "Otomatis: Ready tiap wave, serang zombie (bidik + tembak + reload), lalu Main Lagi di layar hasil. Tombol berbayar (R$) dan Kembali ke Lobi tidak pernah ditekan.", "ob_farm", false, function(v)
+	Config.AutoFarm = v
+end)
+toggle(main, "Auto Main Lagi", "Tekan Main Lagi di layar hasil saja.", "ob_again", false, function(v)
+	Config.AutoPlayAgain = v
+end)
+toggle(main, "Auto Serang Zombie", "Bidik kamera + tembak otomatis ke zombie hidup. Pemain tidak ditarget.", "ob_auto", false, function(v)
+	Config.AutoAttack = v
+end)
+toggle(main, "Auto Ready", "Tekan tombol Ready di MatchUI otomatis (jika ada).", "ob_ready", false, function(v)
+	Config.AutoReady = v
+end)
+add(main, "AddSection", "Gerak")
+toggle(main, "Speed", "Naikkan kecepatan jalan.", "ob_speed", false, function(v)
+	Config.Speed = v
+end)
+slider(main, "Kecepatan", 16, 80, 1, 24, nil, "ob_speedval", function(v)
+	Config.SpeedValue = v
+end)
+toggle(main, "Lompat Tanpa Batas", nil, "ob_infjump", false, function(v)
+	Config.InfJump = v
+end)
+add(main, "AddSection", "Sistem")
+toggle(main, "Anti-AFK", "Cegah kick karena diam.", "ob_afk", true, function(v)
+	Config.AntiAFK = v
+end)
+add(main, "AddSection", "FPS Booster")
+toggle(main, "FPS Booster", "Level di bawah. Semua perubahan dikembalikan saat dimatikan.", "ob_antilag", false, function(v)
+	Config.AntiLag = v
+end)
+add(main, "AddDropdown", {
+	Name = "Level booster",
+	Options = { "1 Ringan (efek, bayangan, post-effect)", "2 Sedang (+ material polos, kualitas render min)", "3 Agresif (+ tekstur/decal disembunyikan)" },
+	Default = "1 Ringan (efek, bayangan, post-effect)",
+	Callback = function(v)
+		Config.LagLevel = tonumber(tostring(v):sub(1, 1)) or 1
+	end,
+})
+toggle(main, "Matikan render 3D", "Layar 3D hitam, UI tetap jalan. Hemat daya untuk AFK; ESP dan lingkaran tidak terlihat.", "ob_norender", false, function(v)
+	Config.NoRender3D = v
+end)
+slider(main, "Batas FPS (0 = tidak diatur)", 0, 60, 5, 0, nil, "ob_fpscap", function(v)
+	Config.FpsCap = v
+end)
+
+-- Bidik
+add(aimTab, "AddSection", "Tembak")
+toggle(aimTab, "Auto Reload", "Reload otomatis saat peluru di magasin habis, Auto Tembak berhenti sementara saat reload.", "ob_reload", true, function(v)
+	Config.AutoReload = v
+end)
+slider(aimTab, "Reload saat peluru <=", 0, 5, 1, 1, nil, "ob_reloadat", function(v)
+	Config.ReloadAt = v
+end)
+add(aimTab, "AddButton", {
+	Name = "Cek tombol Reload & peluru",
+	Desc = "Tampilkan tombol reload dan angka peluru yang terbaca, hasilnya di tab Log.",
+	Callback = function()
+		local btn = findReloadBtn()
+		logLine("[Reload] tombol: " .. (btn and btn:GetFullName() or "tidak ditemukan (akan pakai tombol R)"))
+		local mag, res = readAmmo()
+		logLine("[Reload] peluru terbaca: " .. (mag and (mag .. " / " .. res) or "tidak terbaca") .. (ammoLabel and (" dari " .. ammoLabel:GetFullName()) or ""))
+	end,
+})
+toggle(aimTab, "Auto Tembak saja", "Tembak tanpa menggerakkan kamera.", "ob_fire", false, function(v)
+	Config.AutoFire = v
+end)
+add(aimTab, "AddDropdown", {
+	Name = "Cara tembak",
+	Options = { "Tombol Fire", "Klik layar", "Mouse executor" },
+	Default = "Tombol Fire",
+	Callback = function(v)
+		Config.FireMethod = v
+	end,
+})
+slider(aimTab, "Kecepatan tembak (jeda)", 0.05, 0.5, 0.01, 0.12, " dtk", "ob_firerate", function(v)
+	Config.FireRate = v
+end)
+add(aimTab, "AddButton", {
+	Name = "Tes tembak 1x",
+	Desc = "Ketuk sekali dengan cara di atas, hasilnya di tab Log.",
+	Callback = function()
+		task.spawn(function()
+			logLine("[Tes tembak] cara=" .. Config.FireMethod .. " -> " .. (tap() and "ketukan dikirim" or "gagal (VIM/mouse1press tidak ada)"))
+		end)
+	end,
+})
+toggle(aimTab, "Auto Serang ikut bidik kamera", "Disarankan nyala: tanpa bidik, peluru tidak mengenai zombie.", "ob_autoaim", true, function(v)
+	Config.AutoAim = v
+end)
+add(aimTab, "AddSection", "Silent Aim")
+toggle(aimTab, "Silent Aim (flick kamera sesaat)", "Kamera diarahkan ke zombie hanya saat menembak lalu kembali. Berlaku untuk Auto Tembak/Auto Serang/Auto Farm; menggantikan bidik kamera terus-menerus.", "ob_silentflick", false, function(v)
+	Config.SilentAim = v
+end)
+toggle(aimTab, "Silent Aim hook (eksperimen)", "Peluru dibelokkan lewat hook raycast. Belum terbukti.", "ob_silent", false, function(v)
+	if v and not installHook() then
+		Config.SilentHook = false
+		notify("Gagal", "Executor tidak mendukung hookmetamethod.", "error")
+		return
+	end
+	Config.SilentHook = v
+end)
+toggle(aimTab, "Silent juga saat tembak manual", "Kalau mati, hanya aktif saat Auto Tembak.", "ob_silentalways", false, function(v)
+	Config.SilentAlways = v
+end)
+add(aimTab, "AddButton", {
+	Name = "Cek metode tembak (8 detik)",
+	Desc = "Tembak manual selama 8 detik, hasil di tab Log.",
+	Callback = function()
+		if installHook() then
+			probe = {}
+			probeUntil = os.clock() + 8
+			logLine("[Cek] mulai, tembak sekarang selama 8 detik...")
+			task.delay(8.5, function()
+				local parts = {}
+				for k, v in pairs(probe) do
+					parts[#parts + 1] = k .. "=" .. v
+				end
+				table.sort(parts)
+				logLine("[Cek] metode yang dipakai game: " .. (#parts > 0 and table.concat(parts, ", ") or "tidak ada yang terdeteksi"))
+			end)
+		else
+			logLine("[Cek] executor tidak mendukung hookmetamethod.")
+		end
+	end,
+})
+add(aimTab, "AddSection", "Aim Assist")
+toggle(aimTab, "Aim Assist saja", "Kamera diarahkan ke zombie.", "ob_aim", false, function(v)
+	Config.Aim = v
+end)
+add(aimTab, "AddDropdown", {
+	Name = "Bagian target",
+	Options = { "Kepala", "Badan", "Tengah" },
+	Default = "Badan",
+	Callback = function(v)
+		Config.AimPart = v
+	end,
+})
+add(aimTab, "AddDropdown", {
+	Name = "Prioritas",
+	Options = { "Terdekat", "Dekat Crosshair" },
+	Default = "Terdekat",
+	Callback = function(v)
+		Config.Priority = v
+	end,
+})
+slider(aimTab, "Jarak maksimum", 20, 500, 10, 150, " stud", "ob_range", function(v)
+	Config.AimRange = v
+end)
+slider(aimTab, "Lingkaran FOV", 40, 600, 5, 200, " px", "ob_fov", function(v)
+	Config.AimFov = v
+end)
+slider(aimTab, "Kehalusan", 0, 95, 5, 35, nil, "ob_smooth", function(v)
+	Config.Smooth = v
+end)
+toggle(aimTab, "Wall Check", "Lewati zombie yang terhalang dinding.", "ob_wall", true, function(v)
+	Config.WallCheck = v
+end)
+toggle(aimTab, "Tampilkan lingkaran FOV", nil, "ob_showfov", true, function(v)
+	Config.ShowFov = v
+end)
+
+-- Visual
+add(visTab, "AddSection", "ESP Zombie")
+toggle(visTab, "ESP Zombie", "Sorot zombie terdekat menembus dinding.", "ob_esp", false, function(v)
+	Config.ESP = v
+end)
+slider(visTab, "Jumlah sorotan", 1, 30, 1, 20, nil, "ob_espmax", function(v)
+	Config.EspMax = v
+end)
+slider(visTab, "Jarak ESP", 50, 800, 10, 300, " stud", "ob_esprange", function(v)
+	Config.EspRange = v
+end)
+toggle(visTab, "ESP Teman (hijau)", "Hijau = teman (tidak ditarget), merah = musuh, kuning = belum pasti.", "ob_espfriend", true, function(v)
+	Config.EspFriends = v
+end)
+add(visTab, "AddColorPicker", {
+	Name = "Warna ESP",
+	Default = Color3.fromRGB(255, 60, 60),
+	Callback = function(c)
+		Config.EspColor = c
+	end,
+})
+
+-- Alat
+add(toolTab, "AddParagraph", {
+	Title = "Spy (cari packet turret/barikade)",
+	Content = "Nyalakan Catat Remote. Pilih label, tekan Tandai, lalu lakukan aksinya. Packet spam disembunyikan otomatis. Hasil ada di tab Log.",
+})
+toggle(toolTab, "Catat Remote", "FireServer/InvokeServer, buffer ditampilkan hex.", "spy_on", false, function(v)
+	if v and not installHook() then
+		Config.SpyOn = false
+		notify("Gagal", "Executor tidak mendukung hookmetamethod.", "error")
+		return
+	end
+	Config.SpyOn = v
+end)
+toggle(toolTab, "Filter otomatis", "Sembunyikan packet yang berulang cepat (spam).", "spy_auto", true, function(v)
+	Config.AutoFilter = v
+end)
+toggle(toolTab, "Catat ketukan layar", nil, "spy_click", true, function(v)
+	Config.LogClick = v
+end)
+toggle(toolTab, "Mode Rekam (kill aura)", "Catat paket tembakan lengkap, cocokkan posisi dan ID zombie, log zombie mati dan perubahan uang.", "spy_cap", false, function(v)
+	if v then
+		if not installHook() then
+			Config.Capture = false
+			notify("Gagal", "Executor tidak mendukung hookmetamethod.", "error")
+			return
+		end
+		Config.SpyOn = true
+	end
+	Config.Capture = v
+end)
+add(toolTab, "AddDropdown", {
+	Name = "Label aksi",
+	Options = { "buka menu build", "pasang turret", "pasang barikade", "beli sesuatu", "upgrade", "mulai wave", "tembak", "lainnya" },
+	Default = "pasang turret",
+	Callback = function(v)
+		Config.Marker = v
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Tandai sekarang",
+	Desc = "Sisipkan penanda di log sebelum melakukan aksi.",
+	Callback = function()
+		logLine("===== " .. Config.Marker .. " (" .. os.date("%H:%M:%S") .. ") =====")
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Reset filter otomatis",
+	Callback = function()
+		table.clear(sigCount)
+		table.clear(noise)
+		skipped = 0
+		logLine("[Auto-filter] direset.")
+	end,
+})
+add(toolTab, "AddSection", "AFK dan Rejoin")
+toggle(toolTab, "Watchdog (pulih kalau macet)", "Kalau 4 menit tidak ada kemajuan: coba Ready/Main Lagi/Reload. Dipakai juga oleh Mode AFK.", "ob_watchdog", true, function(v)
+	Config.Watchdog = v
+end)
+toggle(toolTab, "Rejoin otomatis", "Rejoin kalau terputus atau macet 12 menit.", "ob_rejoin", false, function(v)
+	Config.AutoRejoin = v
+end)
+add(toolTab, "AddInput", {
+	Name = "URL skrip untuk dijalankan ulang setelah rejoin",
+	Placeholder = "https://raw.githubusercontent.com/.../Outbreak_Hub.lua",
+	Callback = function(t)
+		t = tostring(t or ""):match("^%s*(.-)%s*$")
+		if t == "" or (t:sub(1, 8) == "https://" and not t:find('["\n\r\\]')) then
+			Config.RequeueURL = t
+		else
+			Config.RequeueURL = ""
+			logLine("[Rejoin] URL ditolak (harus https:// tanpa tanda kutip).")
+		end
+	end,
+})
+add(toolTab, "AddSection", "Teman / Musuh")
+add(toolTab, "AddParagraph", {
+	Title = "Bedakan NPC",
+	Content = "Otomatis lewat atribut, tag, dan nama. Kalau salah, arahkan crosshair ke NPC lalu tekan Tandai. Berlaku untuk semua NPC bernama sama.",
+})
+add(toolTab, "AddButton", {
+	Name = "Pindai NPC (hidup/mati + musuh/teman)",
+	Callback = function()
+		pcall(scanNPC)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Tandai NPC di crosshair = TEMAN",
+	Callback = function()
+		pcall(markNearest, "teman")
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Tandai NPC di crosshair = MUSUH",
+	Callback = function()
+		pcall(markNearest, "musuh")
+	end,
+})
+toggle(toolTab, "Hanya musuh pasti", "Target hanya NPC yang jelas musuh (nama zombie atau ditandai). Yang bertanda ? diabaikan.", "ob_strict", false, function(v)
+	Config.StrictEnemy = v
+end)
+add(toolTab, "AddButton", {
+	Name = "Hapus semua tanda",
+	Callback = function()
+		table.clear(markedFriend)
+		table.clear(markedEnemy)
+		table.clear(classCache)
+		logLine("[Tandai] semua tanda dihapus.")
+	end,
+})
+add(toolTab, "AddSection", "Zombie (hidup/mati)")
+add(toolTab, "AddParagraph", {
+	Title = "Cari zombie asli",
+	Content = "Tekan Pantau Spawn saat wave berjalan dan zombie bermunculan. Script memilih kelompok model terbanyak sebagai zombie asli, lalu membedakan hidup dan mati.",
+})
+add(toolTab, "AddButton", {
+	Name = "Pantau Spawn (12 detik)",
+	Callback = function()
+		pcall(watchSpawns, 12)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Cek hidup/mati",
+	Callback = function()
+		pcall(checkAlive)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Inspeksi zombie terdekat",
+	Callback = function()
+		pcall(inspectNearest)
+	end,
+})
+toggle(toolTab, "Hanya zombie hasil deteksi", "Abaikan Humanoid lain (boneka/NPC) kalau zombie asli sudah terdeteksi.", "ob_onlydet", false, function(v)
+	Config.OnlyDetected = v
+end)
+add(toolTab, "AddButton", {
+	Name = "Reset deteksi zombie",
+	Callback = function()
+		table.clear(zombieKeys)
+		logLine("[Deteksi] direset.")
+	end,
+})
+add(toolTab, "AddSection", "Cari Modul (otomatis)")
+add(toolTab, "AddButton", {
+	Name = "Cari Modul",
+	Desc = "Daftar modul bernama packet/build/turret/shop dll.",
+	Callback = function()
+		pcall(scanModules, false)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Bongkar Isi Modul",
+	Desc = "Tampilkan isi modul yang cocok (di luar ThirdParty).",
+	Callback = function()
+		pcall(scanModules, true)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Scan GC (eksperimen)",
+	Callback = function()
+		pcall(scanGC)
+	end,
+})
+add(toolTab, "AddSection", "Tombol UI (otomatis)")
+add(toolTab, "AddButton", {
+	Name = "Scan UI (turret/beli/ready dll)",
+	Callback = function()
+		pcall(scanUI, false)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Scan UI (semua tombol)",
+	Callback = function()
+		pcall(scanUI, true)
+	end,
+})
+add(toolTab, "AddInput", {
+	Name = "Nomor tombol",
+	Numeric = true,
+	Min = 1,
+	Max = 150,
+	Default = 1,
+	Callback = function(v)
+		Config.ClickIndex = math.floor(tonumber(v) or 1)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Klik tombol nomor itu",
+	Callback = function()
+		pcall(clickIndex, Config.ClickIndex)
+	end,
+})
+
+-- Log
+add(logTab, "AddButton", { Name = "Salin log", Callback = copyLog })
+add(logTab, "AddButton", {
+	Name = "Bersihkan log",
+	Callback = function()
+		table.clear(logBuf)
+		if con then
+			pcall(con.Clear, con)
+		end
+	end,
+})
+add(logTab, "AddButton", {
+	Name = "Info game",
+	Callback = function()
+		logLine("PlaceId " .. game.PlaceId .. " | GameId " .. game.GameId .. " | Hub v" .. VERSION)
+		logLine("JobId " .. game.JobId .. " | Pemain " .. #Players:GetPlayers() .. " | Zombie " .. purge())
+	end,
+})
+con = add(logTab, "AddConsole", { Name = "Log", Height = 260 })
+
+pcall(function()
+	win:AddSettings("Pengaturan")
+end)
+
+----------------------------------------------------------------------
+-- Loop
+----------------------------------------------------------------------
+task.spawn(function()
+	while alive do
+		if aimOn() or fireOn() or silentOn() then
+			local ok, err = pcall(selectTarget)
+			if not ok then
+				target = nil
+				warn("[OutbreakHub] selectTarget: " .. tostring(err))
+			end
+		else
+			target = nil
+		end
+		task.wait(0.1)
+	end
+end)
+
+task.spawn(function()
+	while alive do
+		if fireOn() and os.clock() >= reloadUntil and target and target.part.Parent then
+			if Config.Capture and os.clock() - lastShotLog > 0.5 then
+				lastShotLog = os.clock()
+				local t = target
+				logLine(string.format("[Tembak] target=%s jarak=%.1f", t.model and t.model.Name or "?", t.dist or 0))
+			end
+			if Config.SilentAim then
+				flickUntil = os.clock() + 0.3
+				RunService.Heartbeat:Wait()
+				RunService.Heartbeat:Wait()
+			end
+			pcall(tap)
+			task.wait(Config.FireRate)
+		else
+			task.wait(0.1)
+		end
+	end
+end)
+
+task.spawn(function()
+	while alive do
+		fovFrame.Visible = (aimOn() or Config.SilentAim) and Config.ShowFov
+		fovFrame.Size = UDim2.fromOffset(Config.AimFov * 2, Config.AimFov * 2)
+		pcall(espUpdate)
+		if lagWanted() and not lagApplied and not lagBusy then
+			lagBusy = true
+			task.spawn(function()
+				pcall(lagApply)
+				lagBusy = false
+			end)
+		elseif lagApplied and not lagBusy and ((not lagWanted()) or lagLevelApplied ~= lagLevelWanted()) then
+			pcall(lagRestore)
+		end
+		pcall(renderReconcile)
+		task.wait(0.3)
+	end
+end)
+
+local lastReadyClick, lastAgainClick = 0, 0
+task.spawn(function()
+	while alive do
+		task.wait(2)
+		pcall(function()
+			local now = os.clock()
+			if (Config.AutoReady or farmOn()) and now - lastReadyClick > 10 then
+				local r = findReady()
+				if r and shown(r) and not buttonText(r):find("anda siap", 1, true) then
+					lastReadyClick = now
+					if not clickButton(r) then
+						pressKey(Enum.KeyCode.Y)
+					end
+					logLine("[Farm] Ready ditekan")
+				end
+			end
+			if (Config.AutoPlayAgain or farmOn()) and now - lastAgainClick > 10 then
+				local b = findPlayAgain()
+				if b then
+					lastAgainClick = now
+					if not clickButton(b) then
+						tapGui(b)
+					end
+					logLine("[Farm] Main Lagi ditekan: " .. b:GetFullName())
+				end
+			end
+		end)
+	end
+end)
+
+local TeleportService = game:GetService("TeleportService")
+local rounds, totCred, totXP, resultSeen = 0, 0, 0, false
+local roundStart, curWave = os.clock(), 0
+local lastRejoin, lastProgress, lastSnap = 0, os.clock(), ""
+
+local function rejoin(reason)
+	if os.clock() - lastRejoin < 60 then
+		return
+	end
+	lastRejoin = os.clock()
+	logLine("[Rejoin] " .. tostring(reason))
+	if Config.RequeueURL ~= "" and queue_on_teleport then
+		pcall(queue_on_teleport, 'loadstring(game:HttpGet("' .. Config.RequeueURL .. '"))()')
+	end
+	pcall(function()
+		TeleportService:Teleport(game.PlaceId, LocalPlayer)
+	end)
+end
+
+local function waveInfo()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local m = pg and pg:FindFirstChild("MatchUI")
+	if not m then
+		return nil, nil
+	end
+	local w, left = nil, nil
+	for _, d in ipairs(m:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Text ~= "" and shown(d) then
+			w = w or tonumber(d.Text:match("^Gelombang%s+(%d+)"))
+			left = left or tonumber(d.Text:lower():match("^(%d+)%s+zombie"))
+		end
+	end
+	return w, left
+end
+
+local function checkRound()
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	local m = pg and pg:FindFirstChild("MatchUI")
+	local res = m and m:FindFirstChild("Result")
+	if not (res and shown(res)) then
+		if resultSeen then
+			resultSeen = false
+			roundStart = os.clock()
+		end
+		return
+	end
+	if resultSeen then
+		return
+	end
+	resultSeen = true
+	local parts = {}
+	for _, d in ipairs(res:GetDescendants()) do
+		if d:IsA("TextLabel") and d.Text ~= "" and shown(d) then
+			parts[#parts + 1] = d.Text
+		end
+	end
+	local txt = table.concat(parts, " ")
+	local low = txt:lower()
+	local function num(pattern)
+		local v = low:match(pattern)
+		return v and tonumber((v:gsub("[^%d]", ""))) or 0
+	end
+	local cred = num("([%d,%.]+)%s*kredit")
+	local xp = num("([%d,%.]+)%s*poin%s*xp")
+	if xp == 0 then
+		xp = num("([%d,%.]+)%s*xp")
+	end
+	rounds += 1
+	totCred += cred
+	totXP += xp
+	logLine(string.format("[Putaran] #%d gelombang=%d kredit=+%d xp=+%d durasi=%ds mati-terlihat=%d", rounds, curWave, cred, xp, math.floor(os.clock() - roundStart), deadSeen))
+	if rounds <= 3 then
+		logLine("[Putaran] teks hasil mentah: " .. txt:sub(1, 240))
+	end
+end
+
+track(GuiService.ErrorMessageChanged:Connect(function(msg)
+	if msg and msg ~= "" and (Config.AutoRejoin or Config.AFK24) then
+		task.delay(5, rejoin, "error: " .. tostring(msg):sub(1, 60))
+	end
+end))
+
+task.spawn(function()
+	pcall(function()
+		local pgui = CoreGui:WaitForChild("RobloxPromptGui", 10)
+		local ov = pgui and pgui:FindFirstChild("promptOverlay")
+		if ov then
+			track(ov.ChildAdded:Connect(function(c)
+				if c.Name == "ErrorPrompt" and (Config.AutoRejoin or Config.AFK24) then
+					task.delay(5, rejoin, "prompt error")
+				end
+			end))
+		end
+	end)
+end)
+
+task.spawn(function()
+	while alive do
+		task.wait(2)
+		pcall(checkRound)
+		pcall(function()
+			local w = waveInfo()
+			if w then
+				curWave = w
+			end
+		end)
+	end
+end)
+
+task.spawn(function()
+	local recovered, ticks = false, 0
+	while alive do
+		task.wait(30)
+		ticks += 1
+		pcall(function()
+			if Config.AFK24 and (Config.SpyOn or Config.Capture) then
+				Config.SpyOn = false
+				Config.Capture = false
+			end
+			if (Config.AntiAFK or Config.AFK24) and ticks % 8 == 0 then
+				VirtualUser:CaptureController()
+				VirtualUser:ClickButton2(Vector2.new())
+			end
+			if ticks % 60 == 0 and con then
+				pcall(con.Clear, con)
+			end
+			if not (Config.Watchdog or Config.AFK24) then
+				lastProgress = os.clock()
+				return
+			end
+			local _, left = waveInfo()
+			local snap = moneyText .. "|" .. deadSeen .. "|" .. tostring(curWave) .. "|" .. tostring(left) .. "|" .. tostring(resultSeen)
+			if snap ~= lastSnap then
+				lastSnap = snap
+				lastProgress = os.clock()
+				recovered = false
+				return
+			end
+			local idle = os.clock() - lastProgress
+			if idle > 240 and not recovered then
+				recovered = true
+				logLine("[Watchdog] 4 menit tanpa kemajuan, mencoba pulih (Ready, Main Lagi, Reload)")
+				lastReadyClick, lastAgainClick = 0, 0
+				doReload()
+			elseif idle > 720 and (Config.AutoRejoin or Config.AFK24) then
+				rejoin("tidak ada kemajuan 12 menit")
+			end
+		end)
+	end
+end)
+
+task.spawn(function()
+	while alive do
+		task.wait(1)
+		pcall(updateMoney)
+		local n = purge()
+		local fps = frames
+		frames = 0
+		if stats then
+			pcall(stats.Set, stats, 1, tostring(n))
+			pcall(stats.Set, stats, 2, tostring(fps))
+			pcall(stats.Set, stats, 3, ping() .. " ms")
+			pcall(stats.Set, stats, 4, tostring(skipped))
+			pcall(stats.Set, stats, 5, moneyText)
+			pcall(stats.Set, stats, 6, tostring(deadSeen))
+			pcall(stats.Set, stats, 7, tostring(friendN))
+			pcall(stats.Set, stats, 8, rounds .. " (G" .. curWave .. ")")
+			pcall(stats.Set, stats, 9, totCred .. " kr / " .. totXP .. " xp")
+		end
+	end
+end)
+
+task.spawn(function()
+	while alive do
+		task.wait(0.4)
+		if Config.AutoReload and fireOn() then
+			local ok, mag, res = pcall(readAmmo)
+			if ok and mag and res and mag <= Config.ReloadAt and res > 0 and os.clock() - lastReload > 3 then
+				local how = doReload()
+				logLine("[Reload] peluru " .. mag .. "/" .. res .. " -> " .. tostring(how))
+			end
+		end
+	end
+end)
+
+notify("Outbreak Hub v" .. VERSION, "Siap. Belum diuji, cek tiap fitur dulu.", "success")
