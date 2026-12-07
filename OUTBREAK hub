@@ -1,7 +1,12 @@
 --[[
-	OUTBREAK HUB v2.9.0 (Wabah) - UI: XevoraUI
+	OUTBREAK HUB v3.0.0 (Wabah) - UI: XevoraUI
 	Gabungan Hub v1 + Spy v1, versi game (bukan lobby). PlaceId 95671619445816.
 
+	Baru di v3.0 (Autopilot AFK):
+	- Semua loop self-healing (error -> restart otomatis + log)
+	- Tutup popup, autopilot lobi, auto beli amunisi (UI), tanpa pernah menekan tombol R$
+	- Cek Kesiapan AFK (preflight), penjaga memori + penyegaran rejoin terjadwal, webhook Discord
+	- Rejoin memakai getgenv().OBH_URL atau input URL; ulang otomatis kalau teleport gagal
 	Baru di v2.9 (Silent Aim terverifikasi):
 	- Tembak hanya setelah kamera SEJAJAR dengan titik bidik (toleransi derajat bisa diatur), lalu kamera dilepas
 	- Hook raycast ikut aktif sebagai cadangan; paket hit (0x5a) dihitung -> statistik Akurasi + auto-tune ke Badan
@@ -46,7 +51,7 @@
 	Hanya menarget zombie, bukan pemain. BELUM diuji di Roblox/Delta.
 ]]
 
-local VERSION = "2.9.0"
+local VERSION = "3.0.0"
 local PLACE_ID = 95671619445816
 local UNIVERSE_ID = 10774393358
 local UI_URL = "https://raw.githubusercontent.com/bismaaaa20-cloud/GUI/ui-restyle-redz/Main%20UI"
@@ -80,6 +85,7 @@ local alive = true
 local conns = {}
 local winRef, stats, con = nil, nil, nil
 local fireUntil, lastShotLog, flickUntil = 0, 0, 0
+local AP = { errs = 0, lastHook = 0, lastPopup = 0, lastLobby = 0, lastBuy = 0, lastMem = 0, lastGC = os.clock(), started = os.clock(), afkSeen = false }
 local Lk = { lock = nil, hover = false, home = nil, idle = os.clock(), hold = nil, acq = 0, warned = false, fps = 60, ping = 0, nextHop = 0, t0 = 0, shots = 0, hits = 0, tS = 0, tH = 0, lastTapT = 0, aim = nil, folder = nil, fz = setmetatable({}, { __mode = "k" }), dead = setmetatable({}, { __mode = "k" }), still = setmetatable({}, { __mode = "k" }) }
 local probe, probeUntil = {}, 0
 local moneyLabel, lastMoney, moneyText = nil, nil, "--"
@@ -98,6 +104,12 @@ local Config = {
 	AutoPlayAgain = false,
 	AFK24 = false,
 	Full360 = true,
+	WebhookURL = "",
+	AutoClose = true,
+	LobbyAuto = true,
+	AutoBuyAmmo = true,
+	MemLimitMB = 2000,
+	RefreshHours = 4,
 	HoverMaxDist = 40,
 	HoverAirSecs = 2,
 	HoverCooldown = 5,
@@ -221,6 +233,12 @@ local function logLine(s)
 	if con then
 		pcall(con.Add, con, s)
 	end
+	if AP.say and Config.WebhookURL ~= "" then
+		local tag = s:match("^%[(.-)%]")
+		if tag == "Rejoin" or tag == "Watchdog" or tag == "Mati-Saya" or tag == "Putaran" or tag == "Loop" or tag == "Siap" then
+			AP.say(s)
+		end
+	end
 end
 
 local function copyLog()
@@ -239,6 +257,21 @@ end
 ----------------------------------------------------------------------
 -- Zombie registry
 ----------------------------------------------------------------------
+-- Loop self-healing: kalau satu iterasi error, loop dijalankan ulang otomatis
+function AP.spawn(name, fn)
+	task.spawn(function()
+		while alive do
+			local ok, err = pcall(fn)
+			if ok then
+				return
+			end
+			AP.errs += 1
+			logLine("[Loop] " .. name .. " error, dimulai ulang: " .. tostring(err):sub(1, 90))
+			task.wait(1)
+		end
+	end)
+end
+
 local zombies = {}
 local zombieKeys = {}
 local friendN, deadSeen = 0, 0
@@ -316,7 +349,7 @@ local function quickAlive(model)
 end
 
 local CollectionService = game:GetService("CollectionService")
-local classCache = {}
+local classCache = setmetatable({}, { __mode = "k" })
 local markedFriend, markedEnemy = {}, {}
 local FRIEND_KW = { "ally", "friend", "survivor", "guard", "soldier", "defender", "squad", "bot", "merchant", "vendor", "trader", "shopkeeper", "medic", "teman", "sekutu" }
 local ENEMY_KW = { "zomb", "infect", "walker", "runner", "crawler", "brute", "mutant", "boss", "tank", "bloater", "spitter", "special", "enemy", "hostile", "undead", "ghoul" }
@@ -2183,6 +2216,7 @@ stats = add(main, "AddStats", {
 	{ Label = "Putaran", Value = "0" },
 	{ Label = "Hasil", Value = "0" },
 	{ Label = "Akurasi", Value = "--" },
+	{ Label = "Status", Value = "--" },
 })
 add(main, "AddSection", "Cari Uang")
 toggle(main, "Mode AFK 24 jam", "Auto Farm + booster level 3 + render 3D mati + batas FPS 20 + watchdog + rejoin otomatis. Spy dimatikan otomatis.", "ob_afk24", false, function(v)
@@ -2498,6 +2532,49 @@ add(toolTab, "AddInput", {
 		end
 	end,
 })
+add(toolTab, "AddSection", "Autopilot (AFK tanpa gangguan)")
+toggle(toolTab, "Tutup popup otomatis", "Tutup/Lewati/Skip/Nanti. Tombol berbayar (R$) tidak pernah ditekan.", "ap_close", true, function(v)
+	Config.AutoClose = v
+end)
+toggle(toolTab, "Autopilot lobi", "Di lobi: tekan Main/Mulai/Play. Hanya saat Auto Farm atau Mode AFK aktif.", "ap_lobby", true, function(v)
+	Config.LobbyAuto = v
+end)
+toggle(toolTab, "Auto beli amunisi (UI)", "Tekan tombol amunisi/isi ulang saat cadangan peluru kurang dari 40.", "ap_ammo", true, function(v)
+	Config.AutoBuyAmmo = v
+end)
+slider(toolTab, "Rejoin kalau memori di atas", 1000, 4000, 100, 2000, " MB", "ap_mem", function(v)
+	Config.MemLimitMB = v
+end)
+slider(toolTab, "Penyegaran rejoin tiap (0 = mati)", 0, 12, 1, 4, " jam", "ap_refresh", function(v)
+	Config.RefreshHours = v
+end)
+add(toolTab, "AddInput", {
+	Name = "Webhook Discord (laporan status)",
+	Placeholder = "https://discord.com/api/webhooks/...",
+	Callback = function(t)
+		t = tostring(t or ""):match("^%s*(.-)%s*$")
+		if t == "" or t:match("^https://discord%.com/api/webhooks/") or t:match("^https://discordapp%.com/api/webhooks/") then
+			Config.WebhookURL = t
+		else
+			Config.WebhookURL = ""
+			logLine("[Webhook] URL ditolak (harus webhook Discord https).")
+		end
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Tes webhook",
+	Callback = function()
+		AP.lastHook = 0
+		AP.say("Tes dari Outbreak Hub v" .. VERSION)
+	end,
+})
+add(toolTab, "AddButton", {
+	Name = "Cek kesiapan AFK",
+	Desc = "Periksa semua syarat auto farm; hasil di tab Log.",
+	Callback = function()
+		pcall(AP.preflight)
+	end,
+})
 add(toolTab, "AddSection", "Teman / Musuh")
 add(toolTab, "AddParagraph", {
 	Title = "Bedakan NPC",
@@ -2644,7 +2721,7 @@ end)
 ----------------------------------------------------------------------
 -- Loop
 ----------------------------------------------------------------------
-task.spawn(function()
+AP.spawn("L1", function()
 	while alive do
 		if aimOn() or fireOn() or silentOn() then
 			local ok, err = pcall(selectTarget)
@@ -2659,7 +2736,7 @@ task.spawn(function()
 	end
 end)
 
-task.spawn(function()
+AP.spawn("L2", function()
 	while alive do
 		if fireOn() and os.clock() >= reloadUntil and target and target.part.Parent then
 			if Config.Capture and os.clock() - lastShotLog > 0.5 then
@@ -2705,7 +2782,7 @@ task.spawn(function()
 	end
 end)
 
-task.spawn(function()
+AP.spawn("L3", function()
 	while alive do
 		fovFrame.Visible = (aimOn() or Config.SilentAim) and Config.ShowFov
 		fovFrame.Size = UDim2.fromOffset(Config.AimFov * 2, Config.AimFov * 2)
@@ -2780,7 +2857,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 end))
 
 local lastReadyClick, lastAgainClick = 0, 0
-task.spawn(function()
+AP.spawn("L4", function()
 	while alive do
 		task.wait(2)
 		pcall(function()
@@ -2820,8 +2897,12 @@ local function rejoin(reason)
 	end
 	lastRejoin = os.clock()
 	logLine("[Rejoin] " .. tostring(reason))
-	if Config.RequeueURL ~= "" and queue_on_teleport then
-		pcall(queue_on_teleport, 'loadstring(game:HttpGet("' .. Config.RequeueURL .. '"))()')
+	local url = Config.RequeueURL
+	if url == "" and type(env.OBH_URL) == "string" then
+		url = env.OBH_URL
+	end
+	if queue_on_teleport and url:sub(1, 8) == "https://" and not url:find('["\n\r\\]') then
+		pcall(queue_on_teleport, 'loadstring(game:HttpGet("' .. url .. '"))()')
 	end
 	pcall(function()
 		TeleportService:Teleport(game.PlaceId, LocalPlayer)
@@ -2885,6 +2966,144 @@ local function checkRound()
 	end
 end
 
+-- ===== Autopilot AFK =====
+AP.deny = { "r$", "robux", "beli", "buy", "bonus", "hidup", "revive", "undang", "invite", "lobi", "lobby", "toko", "shop", "store", "premium", "gamepass" }
+
+function AP.say(msg)
+	local url = Config.WebhookURL
+	if url == "" or os.clock() - AP.lastHook < 5 then
+		return
+	end
+	local req = request or http_request or (syn and syn.request)
+	if not req then
+		return
+	end
+	AP.lastHook = os.clock()
+	task.spawn(function()
+		pcall(req, {
+			Url = url,
+			Method = "POST",
+			Headers = { ["Content-Type"] = "application/json" },
+			Body = game:GetService("HttpService"):JSONEncode({ content = "[Outbreak] " .. tostring(msg):sub(1, 1800) }),
+		})
+	end)
+end
+
+-- Klik tombol pertama yang teksnya cocok daftar izin dan tidak ada di daftar larangan (R$, beli, dll)
+function AP.clickWhere(root, allow)
+	for _, d in ipairs(root:GetDescendants()) do
+		if (d:IsA("TextButton") or d:IsA("ImageButton")) and shown(d) then
+			local path = d:GetFullName()
+			if not (path:find("XevoraUI", 1, true) or path:find("TouchGui", 1, true) or path:find("TouchControls", 1, true)) then
+				local t = buttonText(d) .. " " .. d.Name:lower()
+				if hasAny(t, allow) and not hasAny(t, AP.deny) and not hasAny(path, { "offers", "purchase" }) then
+					if not clickButton(d) then
+						tapGui(d)
+					end
+					return d
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function AP.preflight()
+	local good, total = 0, 0
+	local function chk(name, cond)
+		total += 1
+		if cond then
+			good += 1
+		end
+		logLine("[Siap] " .. (cond and "OK    " or "GAGAL ") .. name)
+	end
+	chk("Sentuhan virtual (VIM:SendTouchEvent)", VIM ~= nil and pcall(function()
+		VIM:SendTouchEvent(9, 2, -5, -5)
+	end))
+	chk("Tombol Fire ditemukan", findFireButton() ~= nil)
+	chk("Angka peluru terbaca", (readAmmo()) ~= nil)
+	chk("Tombol Reload ditemukan", findReloadBtn() ~= nil)
+	chk("Folder workspace.Zombies", Lk.folder ~= nil)
+	chk("Hook (hookmetamethod)", hookmetamethod ~= nil and getnamecallmethod ~= nil)
+	chk("firesignal / getconnections", firesignal ~= nil or getconnections ~= nil)
+	chk("Batas FPS (setfpscap)", setfpscap ~= nil)
+	chk("Rejoin + jalan ulang (queue_on_teleport + URL)", queue_on_teleport ~= nil and (Config.RequeueURL ~= "" or type(env.OBH_URL) == "string"))
+	chk("Webhook (request + URL)", Config.WebhookURL ~= "" and (request or http_request or (syn and syn.request)) ~= nil)
+	logLine(string.format("[Siap] %d/%d lolos | memori %d MB | error loop %d. Fire/Reload GAGAL biasanya karena belum di dalam match.", good, total, math.floor(StatsService:GetTotalMemoryUsageMb()), AP.errs))
+end
+
+function AP.tick()
+	local now = os.clock()
+	if Config.AFK24 and not AP.afkSeen then
+		AP.afkSeen = true
+		AP.preflight()
+	elseif not Config.AFK24 then
+		AP.afkSeen = false
+	end
+	if Config.AFK24 and Config.Hover then
+		Config.Hover = false
+	end
+	local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+	if not pg then
+		return
+	end
+	local inMatch = Lk.folder ~= nil or pg:FindFirstChild("MatchUI") ~= nil
+	if (Config.AutoClose or Config.AFK24) and now - AP.lastPopup > 12 then
+		AP.lastPopup = now
+		local b = AP.clickWhere(pg, { "tutup", "close", "lewati", "skip", "nanti", "no thanks", "lain kali" })
+		if b then
+			logLine("[Popup] ditutup: " .. b:GetFullName())
+		end
+	end
+	if (Config.LobbyAuto or Config.AFK24) and farmOn() and not inMatch and now - AP.lastLobby > 8 then
+		AP.lastLobby = now
+		local b = AP.clickWhere(pg, { "mulai", "main", "play", "deploy", "start", "gabung", "join", "antri", "queue", "siap", "ready" })
+		if b then
+			logLine("[Lobi] klik: " .. b:GetFullName())
+		end
+	end
+	if (Config.AutoBuyAmmo or Config.AFK24) and farmOn() and inMatch and now - AP.lastBuy > 20 then
+		AP.lastBuy = now
+		local _, res = readAmmo()
+		if res and res < 40 then
+			local b = AP.clickWhere(pg, { "amunisi", "ammo", "isi ulang", "refill" })
+			if b then
+				logLine("[Amunisi] klik: " .. b:GetFullName())
+			end
+		end
+	end
+	local mem = StatsService:GetTotalMemoryUsageMb()
+	if (Config.AFK24 or Config.AutoRejoin) and mem > Config.MemLimitMB and now - AP.lastMem > 120 then
+		AP.lastMem = now
+		rejoin("memori tinggi " .. math.floor(mem) .. " MB")
+	end
+	local hrs = Config.RefreshHours
+	if Config.AFK24 and hrs > 0 then
+		local el = now - AP.started
+		if el > hrs * 3600 and (resultSeen or el > hrs * 3600 + 1800) then
+			AP.started = now
+			rejoin("penyegaran terjadwal tiap " .. hrs .. " jam")
+		end
+	end
+	if now - AP.lastGC > 600 then
+		AP.lastGC = now
+		pcall(collectgarbage, "collect")
+		table.clear(sigCount)
+		table.clear(noise)
+	end
+end
+
+track(TeleportService.TeleportInitFailed:Connect(function(_, _, msg)
+	task.delay(61, rejoin, "teleport gagal: " .. tostring(msg):sub(1, 40))
+end))
+
+AP.spawn("autopilot", function()
+	while alive do
+		task.wait(5)
+		pcall(AP.tick)
+	end
+end)
+
 local function watchDeath(char)
 	task.spawn(function()
 		local hum = char:WaitForChild("Humanoid", 10)
@@ -2923,7 +3142,7 @@ task.spawn(function()
 	end)
 end)
 
-task.spawn(function()
+AP.spawn("L5", function()
 	while alive do
 		task.wait(2)
 		pcall(checkRound)
@@ -2936,7 +3155,7 @@ task.spawn(function()
 	end
 end)
 
-task.spawn(function()
+AP.spawn("watchdog", function()
 	local recovered, ticks = false, 0
 	while alive do
 		task.wait(30)
@@ -2982,7 +3201,7 @@ task.spawn(function()
 	end
 end)
 
-task.spawn(function()
+AP.spawn("L6", function()
 	while alive do
 		task.wait(1)
 		pcall(updateMoney)
@@ -3002,11 +3221,12 @@ task.spawn(function()
 			pcall(stats.Set, stats, 8, rounds .. " (G" .. curWave .. ")")
 			pcall(stats.Set, stats, 9, totCred .. " kr / " .. totXP .. " xp")
 			pcall(stats.Set, stats, 10, Lk.tS > 0 and (math.min(math.floor(Lk.tH / Lk.tS * 100), 100) .. "% (" .. Lk.tS .. " tembakan)") or "--")
+			pcall(stats.Set, stats, 11, resultSeen and "Layar hasil" or (target and "Bertarung" or "Menunggu"))
 		end
 	end
 end)
 
-task.spawn(function()
+AP.spawn("L7", function()
 	while alive do
 		task.wait(0.4)
 		if Config.AutoReload and fireOn() then
